@@ -15,8 +15,9 @@
   report.md                       人类可读的分析报告（文字结论 + 图表链接）
   figures/fluence_position.png    能量通量空间分布 + 边缘剖面
   figures/energy_fluence_2d.png   探测平面 128×128 能量通量图
-  figures/spectra_by_position.png 4×4 分区能谱
-  figures/spectrum_total.png      总能谱
+  figures/spectra_by_position.png 4×4 分区计数谱（横轴能量、纵轴计数）
+  figures/spectrum_total.png      总能谱（横轴能量、纵轴计数）
+  spectrum_for_gate.txt           GATE GenericSource 可直接加载的外部能谱（能量 MeV + 光子数权重）
 
 ROOT 是唯一原始真相。不再生成 npy/npz 等需要再用代码转换的中间格式；
 所有数值结论直接由 ROOT 现场计算后写入报告。
@@ -39,8 +40,8 @@ import numpy as np
 # ----------------------------------------------------------------------------
 CONFIG = {
     "output_dir": "spec_120kev",
-    "plot_bin_width_keV": 6.0,
-    "energy_fluence_bins": 8,
+    "plot_bin_width_keV": 3.0,
+    "energy_fluence_bins": 4,
 }
 
 # 新脚本不构建水模，只用其半径判断近平面是否仍在水模之前
@@ -146,6 +147,7 @@ def bin_gamma_events(root_files: list[str], cfg: dict[str, Any],
     max_energy = float(cfg["max_energy_keV"])
     n_bins = int(np.ceil(max_energy / bin_width))
     spectrum = np.zeros((regions, regions, n_bins), dtype=np.float64)
+    counts = np.zeros((regions, regions, n_bins), dtype=np.float64)
     x_edges = np.asarray(geo["region_edges_x_mm"], dtype=float)
     y_edges = np.asarray(geo["region_edges_y_mm"], dtype=float)
     fluence_x: list[np.ndarray] = []
@@ -190,6 +192,7 @@ def bin_gamma_events(root_files: list[str], cfg: dict[str, Any],
         valid = inside & valid_energy
         binned_count += int(np.count_nonzero(valid))
         np.add.at(spectrum, (iy[valid], ix[valid], ibin[valid]), energy_mev[valid])
+        np.add.at(counts, (iy[valid], ix[valid], ibin[valid]), 1.0)
 
         fluence_x.append(pos_x[valid])
         fluence_y.append(pos_y[valid])
@@ -198,6 +201,7 @@ def bin_gamma_events(root_files: list[str], cfg: dict[str, Any],
     edges = np.arange(n_bins + 1, dtype=float) * bin_width
     return {
         "spectrum_absolute_MeV": spectrum,
+        "counts_absolute": counts,
         "energy_edges_keV": edges,
         "fluence_x_mm": np.concatenate(fluence_x) if fluence_x else np.array([]),
         "fluence_y_mm": np.concatenate(fluence_y) if fluence_y else np.array([]),
@@ -209,7 +213,7 @@ def bin_gamma_events(root_files: list[str], cfg: dict[str, Any],
     }
 
 
-def save_figures(spectrum: np.ndarray, edges: np.ndarray,
+def save_figures(spectrum: np.ndarray, counts: np.ndarray, edges: np.ndarray,
                  x_edges: np.ndarray, y_edges: np.ndarray,
                  fluence_x: np.ndarray, fluence_y: np.ndarray,
                  fluence_weights: np.ndarray,
@@ -273,7 +277,7 @@ def save_figures(spectrum: np.ndarray, edges: np.ndarray,
     plt.close(fig)
     paths.append(path)
 
-    # 图3：分区能谱，按指定显示 bin 宽合并原始 bin 以降低噪声
+    # 图3：分区计数谱（横轴能量、纵轴计数），按指定 bin 宽合并以降低噪声
     raw_width = float(edges[1] - edges[0])
     max_energy = float(edges[-1])
     if plot_bin_width_keV <= 0:
@@ -288,9 +292,9 @@ def save_figures(spectrum: np.ndarray, edges: np.ndarray,
     group = np.minimum((raw_centers / plot_bin_width_keV).astype(int), n_new - 1)
     assign = np.zeros((len(raw_centers), n_new), dtype=float)
     assign[np.arange(len(raw_centers)), group] = 1.0
-    rebinned = spectrum @ assign
+    rebinned = counts @ assign
     rebinned_centers = 0.5 * (new_edges[:-1] + new_edges[1:])
-    regions = spectrum.shape[0]
+    regions = counts.shape[0]
     fig, axs = plt.subplots(regions, regions, figsize=(12, 9),
                             sharex=True, sharey=True, squeeze=False)
     for iy in range(regions):
@@ -308,22 +312,22 @@ def save_figures(spectrum: np.ndarray, edges: np.ndarray,
     for ax in axs[-1, :]:
         ax.set_xlabel("Energy (keV)")
     for ax in axs[:, 0]:
-        ax.set_ylabel("Energy fluence (MeV/e⁻/bin)")
+        ax.set_ylabel("Counts / bin")
     fig.suptitle(
-        f"Energy spectra by position, {plot_bin_width_keV:g} keV/bin", fontsize=13)
+        f"Photon counts by position, {plot_bin_width_keV:g} keV/bin", fontsize=13)
     fig.tight_layout()
     path = os.path.join(figures_dir, "spectra_by_position.png")
     fig.savefig(path, dpi=180, bbox_inches="tight")
     plt.close(fig)
     paths.append(path)
 
-    # 图4：总谱，保留原始能量分辨率
-    total = spectrum.sum(axis=(0, 1))
+    # 图4：总能谱（横轴能量、纵轴计数），保留原始能量分辨率
+    total = counts.sum(axis=(0, 1))
     fig, ax = plt.subplots(figsize=(7.2, 4.2))
     ax.step(centers, total, where="mid", lw=1.5)
     ax.set_xlabel("Energy (keV)")
-    ax.set_ylabel("Energy fluence (MeV/e⁻/bin)")
-    ax.set_title("Total energy spectrum")
+    ax.set_ylabel("Counts / bin")
+    ax.set_title("Total photon spectrum (counts)")
     ax.grid(alpha=0.3, lw=0.5)
     fig.tight_layout()
     path = os.path.join(figures_dir, "spectrum_total.png")
@@ -332,6 +336,39 @@ def save_figures(spectrum: np.ndarray, edges: np.ndarray,
     paths.append(path)
 
     return paths
+
+
+def export_spectrum_txt(counts_3d: np.ndarray, edges_keV: np.ndarray,
+                        out_dir: str, n_primaries: int) -> tuple[str, int]:
+    """把近平面光子数谱导出为 GATE GenericSource 可直接加载的 txt。
+
+    两列：第 1 列能量（MeV，bin 中心），第 2 列权重（该 bin 内光子数）。
+    GATE 侧用 ``np.loadtxt(path, unpack=True)`` 读入后分别赋给
+    ``source.energy.spectrum_energies`` / ``spectrum_weights``，
+    配合 ``source.energy.type = "spectrum_discrete"`` 使用；权重无需归一化。
+
+    注意：水模体源需要的是“光子数谱”，因此这里用 counts 而不是能量通量谱
+    （能量通量按能量加权，直接当源会偏袒高能光子）。
+    """
+    total_counts = counts_3d.sum(axis=(0, 1))
+    centers_MeV = 0.5 * (edges_keV[:-1] + edges_keV[1:]) / 1000.0
+    mask = total_counts > 0
+    if not np.any(mask):
+        raise RuntimeError("能谱没有任何计数，无法导出 GATE 输入能谱")
+    energies = centers_MeV[mask]
+    weights = total_counts[mask]
+    path = os.path.join(out_dir, "spectrum_for_gate.txt")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("# GATE GenericSource 外部能谱（spectrum_discrete）\n")
+        f.write(f"# 由 spectrum_analyze.py 生成：{n_primaries:,} 个电子，"
+                f"{int(weights.sum()):,} 个近平面 gamma\n")
+        f.write("# 第 1 列：能量 (MeV, bin 中心)；第 2 列：权重 (该 bin 光子数，GATE 内部归一化)\n")
+        f.write("# 用法：e, w = np.loadtxt(file, unpack=True); "
+                "src.energy.type='spectrum_discrete'; "
+                "src.energy.spectrum_energies=e; src.energy.spectrum_weights=w\n")
+        for energy, weight in zip(energies, weights):
+            f.write(f"{energy:.8g} {weight:.8g}\n")
+    return path, int(weights.size)
 
 
 def save_report(out_dir: str, cfg: dict[str, Any],
@@ -343,7 +380,9 @@ def save_report(out_dir: str, cfg: dict[str, Any],
                 spectrum: np.ndarray, edges: np.ndarray,
                 x_edges: np.ndarray, y_edges: np.ndarray,
                 total_absolute: float, plot_bin_width_keV: float,
-                energy_fluence_bins: int) -> str:
+                energy_fluence_bins: int,
+                spectrum_txt_path: str | None = None,
+                spectrum_txt_bins: int = 0) -> str:
     fluence = spectrum.sum(axis=2)
     xc = 0.5 * (x_edges[:-1] + x_edges[1:])
     yc = 0.5 * (y_edges[:-1] + y_edges[1:])
@@ -412,12 +451,12 @@ def save_report(out_dir: str, cfg: dict[str, Any],
         "",
         "![分区能谱](figures/spectra_by_position.png)",
         "",
-        f"每个子图对应一个空间分区，能量轴按 {plot_bin_width_keV:g} keV/bin 显示，"
-        "以降低统计噪声。",
+        f"每个子图对应一个空间分区：横轴能量（按 {plot_bin_width_keV:g} keV/bin 合并显示），"
+        "纵轴为该分区的光子计数。",
         "",
         "![总能谱](figures/spectrum_total.png)",
         "",
-        "总能谱保留原始能量分辨率。",
+        "总能谱：横轴能量、纵轴光子计数（Counts/bin），保留原始能量分辨率。",
         "",
         "## 各分区能量通量",
         "",
@@ -455,9 +494,22 @@ def save_report(out_dir: str, cfg: dict[str, Any],
         lines.append(f"- 运行元数据：{run_summary_source}")
     for path in root_files:
         lines.append(f"- ROOT：{os.path.relpath(path, out_dir)}")
+    if spectrum_txt_path:
+        lines.extend([
+            "",
+            "## GATE 外部能谱",
+            "",
+            f"- 文件：`{os.path.relpath(spectrum_txt_path, out_dir)}`",
+            f"- 共 {spectrum_txt_bins} 个能量 bin，两列：能量 (MeV, bin 中心) / 权重 (光子数)。",
+            "- 用途：作为 `xray_water_cylinder.py` 中 `GenericSource` 的输入"
+            "（`energy.type = \"spectrum_discrete\"`，"
+            "`np.loadtxt(..., unpack=True)` 读入 energies / weights）。",
+            "- 权重为该能量 bin 的光子数，GATE 内部按 CDF 归一化，无需手工归一。",
+        ])
+
     lines.extend([
         "",
-        "最终产物只有本 `report.md` 与 `figures/` 中的图片；"
+        "最终产物为本 `report.md`、`figures/` 中的图片与 `spectrum_for_gate.txt`；"
         "不生成需要再次用代码转换的 npy/npz 中间文件。",
         "",
     ])
@@ -495,6 +547,7 @@ def main() -> int:
 
     figure_paths = save_figures(
         spectrum,
+        result["counts_absolute"],
         result["energy_edges_keV"],
         x_edges,
         y_edges,
@@ -505,6 +558,15 @@ def main() -> int:
         float(CONFIG["plot_bin_width_keV"]),
         energy_fluence_bins,
     )
+    spectrum_txt_path = None
+    spectrum_txt_bins = 0
+    if gamma_count:
+        spectrum_txt_path, spectrum_txt_bins = export_spectrum_txt(
+            result["counts_absolute"],
+            result["energy_edges_keV"],
+            out_dir,
+            n_primaries,
+        )
     report_path = save_report(
         out_dir,
         cfg,
@@ -524,6 +586,8 @@ def main() -> int:
         total_absolute,
         float(CONFIG["plot_bin_width_keV"]),
         energy_fluence_bins,
+        spectrum_txt_path,
+        spectrum_txt_bins,
     )
 
     print("=" * 72, flush=True)
@@ -534,9 +598,12 @@ def main() -> int:
     if gamma_count:
         print(f"平均光子能量      : {1000.0 * total_absolute / gamma_count:.3f} keV", flush=True)
     print(f"分析报告          : {report_path}", flush=True)
+    if spectrum_txt_path:
+        print(f"GATE 能谱 txt     : {spectrum_txt_path} "
+              f"（{spectrum_txt_bins} bins，供 xray_water_cylinder.py 直接加载）", flush=True)
     for path in figure_paths:
         print(f"图                : {path}", flush=True)
-    print("未生成 npy/npz；最终产物为人类可读的报告和图表。", flush=True)
+    print("未生成 npy/npz；最终产物为报告、图表与 GATE 能谱 txt。", flush=True)
     print("=" * 72, flush=True)
     return 0
 

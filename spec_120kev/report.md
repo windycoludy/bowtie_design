@@ -15,8 +15,8 @@
 - 近平面尺寸：12.7212 × 12.7212 mm
 - 空间分区：4×4
 - 能谱范围：0–120 keV，2 keV/bin
-- 分区谱绘图 bin 宽：6 keV/bin（原始 2 keV/bin）
-- 探测平面能量通量二维图：8×8 bin
+- 分区谱绘图 bin 宽：3 keV/bin（原始 2 keV/bin）
+- 探测平面能量通量二维图：4×4 bin
 
 ## 图表
 
@@ -26,15 +26,15 @@
 
 ![探测平面能量通量二维图](figures/energy_fluence_2d.png)
 
-横坐标为探测平面 X (mm)，纵坐标为 Y (mm)，共 8×8 个 bin，颜色为每入射电子的能量通量（MeV/e⁻/bin）。
+横坐标为探测平面 X (mm)，纵坐标为 Y (mm)，共 4×4 个 bin，颜色为每入射电子的能量通量（MeV/e⁻/bin）。
 
 ![分区能谱](figures/spectra_by_position.png)
 
-每个子图对应一个空间分区，能量轴按 6 keV/bin 显示，以降低统计噪声。
+每个子图对应一个空间分区：横轴能量（按 3 keV/bin 合并显示），纵轴为该分区的光子计数。
 
 ![总能谱](figures/spectrum_total.png)
 
-总能谱保留原始能量分辨率。
+总能谱：横轴能量、纵轴光子计数（Counts/bin），保留原始能量分辨率。
 
 ## 各分区能量通量
 
@@ -60,4 +60,11 @@
 - 配置文件：config.json
 - ROOT：plane_gamma.root
 
-最终产物只有本 `report.md` 与 `figures/` 中的图片；不生成需要再次用代码转换的 npy/npz 中间文件。
+## GATE 外部能谱
+
+- 文件：`spectrum_for_gate.txt`
+- 共 56 个能量 bin，两列：能量 (MeV, bin 中心) / 权重 (光子数)。
+- 用途：作为 `xray_water_cylinder.py` 中 `GenericSource` 的输入（`energy.type = "spectrum_discrete"`，`np.loadtxt(..., unpack=True)` 读入 energies / weights）。
+- 权重为该能量 bin 的光子数，GATE 内部按 CDF 归一化，无需手工归一。
+
+最终产物为本 `report.md`、`figures/` 中的图片与 `spectrum_for_gate.txt`；不生成需要再次用代码转换的 npy/npz 中间文件。

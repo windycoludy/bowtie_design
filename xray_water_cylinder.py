@@ -4,11 +4,13 @@
 电子束打靶 → X 射线投影仿真（Gate 10 / Geant4）
 =================================================
 模拟内容
-  1. 电子束打靶：mono 能量电子沿 +x 入射倾斜钨靶（阳极靶角可调），产生韧致辐射 X 射线
-  2. 靶材靶角：target_angle 为靶面与电子束轴的夹角（典型 7~15 deg）
+  1. 光子源：直接加载 spectrum_analyze.py 生成的能谱 txt（电子打靶+滤过已在第一阶段完成），
+     以 GenericSource 的 spectrum_discrete 方式按能量抽样
+  2. 发射模型：焦点处 0.8 mm 的矩形发射窗口（点源近似），方向在朝 +Z 的前向锥内
+     均匀抽样（iso + theta），锥半张角 = atan(探测器半对角 / SDD)，恰好覆盖探测器
   3. 水圆柱模体：圆柱轴沿 y（垂直于光轴），受 SOD 控制
   4. 平板探测器：SOD / SDD 控制距离，像素尺寸与矩阵大小可配
-  5. 固定滤过层：靶面焦点前方 40 mm 处插入 40×40 mm、0.8 mm 厚铝板
+  5. 不再放铝滤过片：固定滤过已包含在第一阶段能谱中（避免二次滤过）
   6. 记录沉积能量：DoseActor 输出每个探测器像素内的能量沉积（MeV）图像
 
 坐标系约定（右手系，单位在内部统一换算到 mm）
@@ -22,9 +24,9 @@
   （--n / --threads / --out / --max-per-run）。
   固定配置（靶、材料、滤过、阈值等）在 Config 上方的常量区。
   用法：python xray_water_cylinder.py
-        python xray_water_cylinder.py --view / --tracks
+        python xray_water_cylinder.py --view
   --n 超过 Geant4 单次 BeamOn 上限时自动分批，并用 OpenGate split/merge 合并结果。
-  快速验证几何可用 --view / --tracks 并把 --n 调小。
+  快速验证用 --view（终端回车/N 手动发射看轨迹）。
 """
 
 from __future__ import annotations
@@ -64,6 +66,7 @@ import opengate_core as gate_core
 # 物理常量
 # ----------------------------------------------------------------------------
 mm = gate.g4_units.mm
+deg = gate.g4_units.deg
 keV = gate.g4_units.keV
 MeV = gate.g4_units.MeV
 s = gate.g4_units.s
@@ -81,7 +84,8 @@ TARGET_MATERIAL = "G4_W"
 TARGET_ANGLE_DEG = 12.0
 TARGET_SIZE_MM = (15.0, 15.0, 5)     # 靶面横向(x) × 靶面纵向(y) × 厚度(z)，局部坐标，单位 mm
 SOURCE_TO_TARGET_MM = 30.0
-ELECTRON_SPOT_MM = 0.7                # 电子束斑直径，平行束
+ELECTRON_SPOT_MM = 0.7                # 电子束斑直径，平行束（第一阶段用）
+FOCAL_SPOT_MM = 0.8                    # 第二阶段光子源矩形发射窗口边长（0.8 mm 点源）
 
 PHANTOM_MATERIAL = "G4_WATER"
 PHANTOM_LENGTH_MM = 200.0
@@ -112,8 +116,9 @@ class Config:
     phantom_radius_mm: float = 100.0
     matrix: int = 512               # 探测器矩阵（正方形）
     pixel_size_mm: float = 0.8398
-    visu: str = "off"               # off | view | tracks
+    visu: str = "off"               # off | view
     output_dir: str = "200mm"
+    spectrum_file: str = "spec_120kev/spectrum_for_gate.txt"  # 第一阶段导出的能谱 txt
     max_primaries_per_run: int = 0  # 0 = 使用平台上限；调小可强制分批
 
     def validate(self) -> None:
@@ -121,12 +126,10 @@ class Config:
             raise ValueError("max_primaries_per_run 不能为负数")
         if self.n_primaries < 0:
             raise ValueError("n_primaries 不能为负数")
-        if self.visu not in ("off", "view", "tracks"):
-            raise ValueError("visu 只能是 off / view / tracks")
+        if self.visu not in ("off", "view"):
+            raise ValueError("visu 只能是 off / view")
         if self.sdd_mm <= self.sod_mm:
             raise ValueError("SDD 必须大于 SOD（探测器在水模之后）")
-        if not 0 < AL_FILTER_Z_MM < self.sod_mm - self.phantom_radius_mm:
-            raise ValueError("铝滤过片必须在靶前方、水模之前（调整 AL_FILTER_Z_MM）")
 
         fov = self.matrix * self.pixel_size_mm
         projected = 2.0 * self.phantom_radius_mm * self.sdd_mm / self.sod_mm
@@ -187,6 +190,30 @@ def clean_chunk_outputs(out_dir: str) -> None:
 
 
 # ----------------------------------------------------------------------------
+# 外部能谱加载（GATE 的 spectrum_discrete 方式）
+# ----------------------------------------------------------------------------
+def _load_spectrum(path: str) -> tuple[np.ndarray, np.ndarray]:
+    """读取能谱 txt（两列：能量 MeV / 权重），返回 (energies, weights)。
+
+    GATE GenericSource 的 ``energy.type = "spectrum_discrete"`` 需要离散能量
+    ``spectrum_energies``（MeV）与对应权重 ``spectrum_weights``；权重由 GATE
+    内部按 CDF 归一化，无需手工归一。这正是 GATE 加载外部能谱的标准做法。
+    """
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"找不到能谱文件：{path}\n"
+            "请先运行 python3 spectrum_analyze.py 生成 spectrum_for_gate.txt")
+    energies, weights = np.loadtxt(path, unpack=True, comments="#")
+    energies = np.atleast_1d(energies).astype(float)
+    weights = np.atleast_1d(weights).astype(float)
+    if energies.size != weights.size:
+        raise ValueError(f"能谱两列长度不一致：{energies.size} vs {weights.size}（{path}）")
+    if energies.size == 0:
+        raise ValueError(f"能谱为空：{path}")
+    return energies * MeV, weights
+
+
+# ----------------------------------------------------------------------------
 # 仿真构建
 # ----------------------------------------------------------------------------
 def build_simulation(cfg: Config, out_dir: str) -> gate.Simulation:
@@ -199,34 +226,33 @@ def build_simulation(cfg: Config, out_dir: str) -> gate.Simulation:
     sim.world.size = [WORLD_SIZE_MM * mm] * 3
     sim.world.material = "G4_Galactic"
 
-    # --- 靶：倾斜钨靶（靶角 = 靶面与电子束轴夹角）-------------------------
-    # 靶面几何中心（等效 X 射线焦点）固定在 z = -SOD；电子源在其上游 30 mm 处，
-    # 电子束沿 +x 正打靶面中心。绕 y 轴旋转 -θ 后法线 n = (-sinθ, 0, cosθ)：
-    # n·beam = -sinθ < 0，电子从 +z 面入射；n·(+z) = cosθ > 0，光子向 +z 出射。
-    # 靶体中心需相对焦点沿 -n 退回半个靶厚，因此不在 z = -SOD。
-    target_rot, _, target_face_center, target_body_center = _target_geometry(cfg)
-    target = sim.add_volume("Box", "target")
-    target.size = [v * mm for v in TARGET_SIZE_MM]
-    target.material = TARGET_MATERIAL
-    target.translation = (target_body_center * mm).tolist()
-    target.rotation = target_rot
-    target.mother = "world"
+    # 焦点（等效 X 射线源点）固定在 z = -SOD；本阶段只做光子输运，
+    # 电子打靶与钨靶已在第一阶段完成，因此不再建靶。
+    _, _, target_face_center, _ = _target_geometry(cfg)
 
-    # --- 源：0.7 mm 圆盘束斑，沿 +x 平行入射 --------------------------------
-    # 圆盘默认法线沿 z；绕 y 转 90° 后法线沿 x，正对电子束方向。
-    beam = sim.add_source("GenericSource", "ebeam")
-    beam.particle = "e-"
-    beam.energy.type = "mono"
-    beam.energy.mono = cfg.energy_keV * keV
-    beam.position.type = "disc"
-    beam.position.radius = ELECTRON_SPOT_MM / 2.0 * mm
-    beam.position.rotation = Rot.from_euler("y", 90, degrees=True).as_matrix()
-    beam.position.translation = (
-        (target_face_center - np.array([SOURCE_TO_TARGET_MM, 0.0, 0.0])) * mm
-    ).tolist()
-    beam.direction.type = "momentum"
-    beam.direction.momentum = [1, 0, 0]
-    beam.number_of_primaries = int(cfg.n_primaries)
+    # --- 源：外部能谱光子点源 --------------------------------------------
+    # 能谱 txt 由 spectrum_analyze.py 生成（两列：能量 MeV / 光子数权重）。
+    # GATE 加载外部能谱的标准做法：energy.type = "spectrum_discrete"，
+    # 把 np.loadtxt 读出的两列分别赋给 spectrum_energies / spectrum_weights。
+    energies_MeV, weights = _load_spectrum(cfg.spectrum_file)
+    src = sim.add_source("GenericSource", "xray_spectrum")
+    src.particle = "gamma"
+    src.energy.type = "spectrum_discrete"
+    src.energy.spectrum_energies = energies_MeV
+    src.energy.spectrum_weights = weights
+    # 0.8 mm 矩形发射窗口（零厚矩形，点源近似）：在焦点处 x-y 平面内均匀布点。
+    src.position.type = "box"
+    src.position.size = [FOCAL_SPOT_MM * mm, FOCAL_SPOT_MM * mm, 0]
+    src.position.translation = (target_face_center * mm).tolist()
+    # 前向锥：半张角 α = atan(探测器半对角 / SDD)，恰好覆盖整个探测器。
+    # GATE 的 iso 方向约定 z = -cosθ（θ=0 指向 -Z），故朝 +Z 需 θ∈[180°-α, 180°]。
+    detector_side_mm = cfg.matrix * cfg.pixel_size_mm
+    half_diagonal_mm = 0.5 * detector_side_mm * np.sqrt(2.0)
+    theta_max_deg = float(np.degrees(np.arctan(half_diagonal_mm / cfg.sdd_mm)))
+    src.direction.type = "iso"
+    src.direction.theta = [(180.0 - theta_max_deg) * deg, 180.0 * deg]
+    src.direction.phi = [0.0, 360.0 * deg]
+    src.number_of_primaries = int(cfg.n_primaries)
 
     # --- 水圆柱模体：轴沿 y，中心在原点 ------------------------------------
     phantom = sim.add_volume("Tubs", "water_cylinder")
@@ -238,14 +264,8 @@ def build_simulation(cfg: Config, out_dir: str) -> gate.Simulation:
     phantom.rotation = Rot.from_euler("x", 90, degrees=True).as_matrix()  # 圆柱轴 z → y
     phantom.mother = "world"
 
-    # --- 固定滤过：铝板，横向 40 × 40 mm，厚度由 AL_FILTER_THICKNESS_MM 给定
-    # 位置固定在靶面焦点沿 +z 方向 40 mm，即世界坐标 z = 40 - SOD。
-    al_filter = sim.add_volume("Box", "al_filter")
-    al_filter.size = [AL_FILTER_SIDE_MM * mm, AL_FILTER_SIDE_MM * mm,
-                      AL_FILTER_THICKNESS_MM * mm]
-    al_filter.material = AL_FILTER_MATERIAL
-    al_filter.translation = [0, 0, (AL_FILTER_Z_MM - cfg.sod_mm) * mm]
-    al_filter.mother = "world"
+    # 说明：固定铝滤过片放在第一阶段（能谱仿真）中，本阶段能谱已含滤过，
+    # 因此不再重复插入铝板，避免二次滤过。
 
     # --- 平板探测器 --------------------------------------------------------
     det_width = cfg.matrix * cfg.pixel_size_mm * mm
@@ -263,18 +283,16 @@ def build_simulation(cfg: Config, out_dir: str) -> gate.Simulation:
         # 隐藏 world box：color 第 4 个分量是可见性/透明度，0 = 不画。
         sim.world.color = [1.0, 1.0, 1.0, 0.0]
         visu_colors = {
-            "target": [0.75, 0.75, 0.80, 1.00],         # 钨靶：灰白
             "water_cylinder": [0.20, 0.55, 0.95, 0.55],  # 水模：半透明蓝
-            "al_filter": [0.20, 0.85, 0.65, 0.45],       # 铝片：半透明青绿
             "detector": [0.95, 0.75, 0.15, 1.00],        # 探测器：黄
         }
         volumes = sim.volume_manager.volumes
         for name, color in visu_colors.items():
             if name in volumes:
                 volumes[name].color = color
-        beam.visualization.count = 500
-        beam.visualization.color = "red"
-        beam.visualization.size = 4
+        src.visualization.count = 500
+        src.visualization.color = "red"
+        src.visualization.size = 4
 
     # --- 沉积能量记录 ------------------------------------------------------
     dose = sim.add_actor("DoseActor", "detector_edep")
@@ -289,15 +307,12 @@ def build_simulation(cfg: Config, out_dir: str) -> gate.Simulation:
 
     # --- 物理 --------------------------------------------------------------
     pm = sim.physics_manager
-    pm.physics_list_name = "G4EmLivermorePhysics"    # 低能电子/光子，含韧致辐射
+    pm.physics_list_name = "G4EmLivermorePhysics"    # 低能光子输运
 
-    # 生产阈值：靶内必须足够小，否则韧致光子被截断、X 射线产额严重偏低
-    cut_target = CUT_TARGET_MM * mm
+    # 生产阈值：本阶段只有光子输运（无靶），按默认 cut 设置各体积的二次粒子产生阈值。
     cut_default = CUT_DEFAULT_MM * mm
     try:
-        for particle in ("e-", "gamma", "e+"):
-            pm.set_production_cut("target", particle, cut_target)
-        cut_volumes = ["world", "water_cylinder", "al_filter", "detector"]
+        cut_volumes = ["world", "water_cylinder", "detector"]
         for vol in cut_volumes:
             for particle in ("e-", "gamma", "e+"):
                 pm.set_production_cut(vol, particle, cut_default)
@@ -362,20 +377,27 @@ def summarize(edep_zyx: np.ndarray, cfg: Config, elapsed: float,
     plane = np.squeeze(edep_zyx)
     total_mev = float(plane.sum())
     nz = int(np.count_nonzero(plane))
-    _, target_normal, target_face_center, target_body_center = _target_geometry(cfg)
+    _, _, source_center, _ = _target_geometry(cfg)
+    energies_MeV, _ = _load_spectrum(cfg.spectrum_file)
+    det_side_mm = cfg.matrix * cfg.pixel_size_mm
+    half_diagonal_mm = 0.5 * det_side_mm * np.sqrt(2.0)
+    theta_max_deg = float(np.degrees(np.arctan(half_diagonal_mm / cfg.sdd_mm)))
     stats = {
         "elapsed_s": round(elapsed, 1),
         "n_primaries": cfg.n_primaries,
-        "energy_keV": cfg.energy_keV,
-        "target_material": TARGET_MATERIAL,
-        "target_angle_deg": TARGET_ANGLE_DEG,
+        "source_mode": "external_spectrum",
+        "spectrum_file": cfg.spectrum_file,
+        "spectrum_bins": int(energies_MeV.size),
+        "spectrum_min_keV": round(float(energies_MeV.min()) * 1000.0, 3),
+        "spectrum_max_keV": round(float(energies_MeV.max()) * 1000.0, 3),
+        "focal_spot_mm": FOCAL_SPOT_MM,
+        "emission_window": f"rectangle {FOCAL_SPOT_MM:g}x{FOCAL_SPOT_MM:g} mm, forward cone",
+        "cone_half_angle_deg": round(theta_max_deg, 4),
+        "cone_theta_deg": [round(180.0 - theta_max_deg, 4), 180.0],
         "sod_mm": cfg.sod_mm,
         "sdd_mm": cfg.sdd_mm,
         "coordinate_origin": "water_cylinder_center",
-        "target_face_center_z_mm": float(target_face_center[2]),
-        "target_center_x_mm": float(target_body_center[0]),
-        "target_z_mm": float(target_body_center[2]),
-        "target_normal": [float(v) for v in target_normal],
+        "source_z_mm": float(source_center[2]),
         "water_cylinder_z_mm": 0.0,
         "detector_z_mm": cfg.sdd_mm - cfg.sod_mm,
         "magnification": round(cfg.sdd_mm / max(cfg.sod_mm, 1e-9), 3),
@@ -383,11 +405,6 @@ def summarize(edep_zyx: np.ndarray, cfg: Config, elapsed: float,
         "matrix": [cfg.matrix, cfg.matrix],
         "detector_material": DETECTOR_MATERIAL,
         "detector_thickness_mm": DETECTOR_THICKNESS_MM,
-        "aluminum_filter_material": AL_FILTER_MATERIAL,
-        "aluminum_filter_thickness_mm": AL_FILTER_THICKNESS_MM,
-        "aluminum_filter_offset_from_target_mm": AL_FILTER_Z_MM,
-        "aluminum_filter_z_mm": AL_FILTER_Z_MM - cfg.sod_mm,
-        "electron_spot_mm": ELECTRON_SPOT_MM,
         "total_edep_MeV": total_mev,
         "total_edep_J": total_mev * 1.602176634e-13,
         "mean_edep_MeV_per_pixel": total_mev / plane.size,
@@ -431,41 +448,82 @@ def parse_args(argv=None) -> Config:
 
     p = argparse.ArgumentParser(description="Gate 10 锥束 X 射线成像仿真")
     p.add_argument("--view", action="store_true",
-                   help="只打开 Qt 窗口看几何；关闭窗口后脚本继续跑完并保存结果")
-    p.add_argument("--tracks", action="store_true",
-                   help="打开 Qt 窗口并在窗口期间发射粒子、实时显示轨迹；"
-                        "未指定 --n 时默认 5 个")
-    p.add_argument("--n", type=int, default=None, help="电子数")
+                   help="打开 Qt 窗口并在终端手动发射看轨迹：回车=发射 1 个，"
+                        "输入整数 N=发射 N 个，q=结束（仅看轨迹，不汇总 edep）")
+    p.add_argument("--n", type=int, default=None, help="光子数（普通仿真模式的事件数）")
     p.add_argument("--threads", type=int, default=None, help="线程数（可视化时强制为 1）")
     p.add_argument("--out", default=None, help="结果输出目录")
+    p.add_argument("--spectrum", default=None,
+                   help="外部能谱 txt 路径（默认 spec_120kev/spectrum_for_gate.txt）")
     p.add_argument("--max-per-run", type=int, default=None,
                    help="单次 BeamOn 的粒子数上限；默认 Geant4 G4int 上限。"
                         "超过时自动分批并用 OpenGate 合并结果")
     a = p.parse_args(argv)
 
     cfg = Config()
-    if a.tracks:
-        cfg.visu = "tracks"
-        if a.n is None:
-            cfg.n_primaries = 5
-    elif a.view:
+    if a.view:
         cfg.visu = "view"
-        if a.n is None:
-            cfg.n_primaries = 1
     if a.n is not None:
         cfg.n_primaries = a.n
     if a.threads is not None:
         cfg.threads = a.threads
     if a.out:
         cfg.output_dir = a.out
+    if a.spectrum:
+        cfg.spectrum_file = a.spectrum
     if a.max_per_run is not None:
         cfg.max_primaries_per_run = a.max_per_run
     return cfg
 
 
+def _view_hook(engine) -> None:
+    """在 Qt 窗口打开后，由终端手动触发发射（回车=1，N=发射 N 个，q=结束）。
+
+    opengate 的 user_hook_after_init 在 visu_commands（含 /vis/open、drawVolume）
+    执行完之后、正式 run 之前被调用；此时 engine.g4_ui 是可用的 G4UImanager，
+    可直接 ApplyCommand("/run/beamOn N") 手动发射并刷新视图（已实测 code=0）。
+    """
+    ui = getattr(engine, "g4_ui", None)
+    if ui is None:
+        print("[view] 无法获取 G4UImanager，跳过手动发射", flush=True)
+        return
+    for cmd in ("/tracking/storeTrajectory 1",
+                "/vis/scene/add/trajectories smooth",
+                "/vis/scene/endOfEventAction accumulate 1000"):
+        ui.ApplyCommand(cmd)
+    ui.ApplyCommand("/vis/viewer/flush")
+    print("\n[view] 窗口已打开：回车=发射 1 个；输入整数 N=发射 N 个；q=结束。\n",
+          flush=True)
+    while True:
+        try:
+            text = input("gate> ").strip()
+        except EOFError:
+            break
+        if text.lower() in ("q", "quit", "exit"):
+            break
+        if text == "":
+            n = 1
+        else:
+            try:
+                n = int(text)
+            except ValueError:
+                print("请输入：回车 / 正整数 N / q", flush=True)
+                continue
+            if n < 1:
+                print("N 必须 >= 1", flush=True)
+                continue
+        code = ui.ApplyCommand(f"/run/beamOn {n}")
+        ui.ApplyCommand("/vis/viewer/flush")
+        print(f"[view] 已发射 {n} 个事件（ApplyCommand code={code}）", flush=True)
+
+
 def main() -> int:
     cfg = parse_args()
     cfg.validate()
+    if cfg.visu == "view":
+        # 可视模式：事件数量由 _view_hook 在窗口里手动触发；这里固定为 1，
+        # 让源完成初始化即可，退出交互后不再自动跑一大批事件。
+        cfg.n_primaries = 1
 
     platform_limit = platform_max_primaries_per_run()
     requested_limit = cfg.max_primaries_per_run
@@ -494,9 +552,11 @@ def main() -> int:
         "chunk_sizes": chunk_sizes,
     }
 
-    _, _, target_face_center, target_body_center = _target_geometry(cfg)
+    _, _, source_center, _ = _target_geometry(cfg)
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
+    if not os.path.isabs(cfg.spectrum_file):
+        cfg.spectrum_file = os.path.join(script_dir, cfg.spectrum_file)
     out_dir = cfg.output_dir or os.path.join(script_dir, "results")
     out_dir = os.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
@@ -505,27 +565,33 @@ def main() -> int:
     with open(os.path.join(out_dir, "config.json"), "w", encoding="utf-8") as f:
         json.dump(asdict(cfg), f, ensure_ascii=False, indent=2)
 
+    spec_energies, spec_weights = _load_spectrum(cfg.spectrum_file)
+    detector_side_mm = cfg.matrix * cfg.pixel_size_mm
+    half_diagonal_mm = 0.5 * detector_side_mm * np.sqrt(2.0)
+    theta_max_deg = float(np.degrees(np.arctan(half_diagonal_mm / cfg.sdd_mm)))
+
     print("=" * 72, flush=True)
-    print(f"源：{cfg.energy_keV} keV e- × {cfg.n_primaries:,} → {TARGET_MATERIAL} 靶"
-          f"（靶角 {TARGET_ANGLE_DEG}°，靶厚 {TARGET_SIZE_MM[2]} mm）", flush=True)
+    print(f"源：外部能谱光子源 × {cfg.n_primaries:,}（{cfg.energy_keV:g} keV 命名）"
+          f"；能谱 {spec_energies.size} bins，"
+          f"{spec_energies.min()*1000:.1f}–{spec_energies.max()*1000:.1f} keV", flush=True)
+    print(f"能谱文件：{cfg.spectrum_file}", flush=True)
     if chunked:
         print(f"分批：单次上限 {max_per_run:,}，拆为 {len(chunk_sizes)} 批："
               f"{', '.join(f'{n:,}' for n in chunk_sizes)}；"
               "使用 OpenGate split/merge 自动合并。", flush=True)
     else:
         print(f"运行：单次 BeamOn（上限 {max_per_run:,}）", flush=True)
-    print(f"电子束：斑直径 {ELECTRON_SPOT_MM:g} mm，沿 +x 平行入射，"
-          f"正打靶面几何中心 (0, 0, {target_face_center[2]:g})", flush=True)
+    print(f"发射：{FOCAL_SPOT_MM:g} mm 矩形窗口（点源近似）位于焦点 "
+          f"z = {source_center[2]:g} mm；前向锥 θ∈[{180.0 - theta_max_deg:.3f}°,180°]，"
+          f"半张角 {theta_max_deg:.3f}°（覆盖探测器半对角 "
+          f"{half_diagonal_mm:.1f} mm @ SDD {cfg.sdd_mm:g} mm）", flush=True)
     print(f"几何：SOD {cfg.sod_mm} mm / SDD {cfg.sdd_mm} mm / 放大率 "
           f"{cfg.sdd_mm / cfg.sod_mm:.2f}×；水模中心为原点"
-          f"（靶面焦点 z = {target_face_center[2]:g} mm，"
-          f"靶体中心 z = {target_body_center[2]:g} mm，"
-          f"探测器 z = {cfg.sdd_mm - cfg.sod_mm:g} mm）", flush=True)
+          f"（源 z = {source_center[2]:g} mm，探测器 z = {cfg.sdd_mm - cfg.sod_mm:g} mm）",
+          flush=True)
     print(f"模体：水圆柱 r={cfg.phantom_radius_mm} mm / 长 {PHANTOM_LENGTH_MM} mm，"
           "中心在 (0, 0, 0)", flush=True)
-    print(f"滤过：{AL_FILTER_MATERIAL} {AL_FILTER_THICKNESS_MM} mm"
-          f"（靶面焦点前方 {AL_FILTER_Z_MM:g} mm，世界 z = {AL_FILTER_Z_MM - cfg.sod_mm:g} mm）",
-          flush=True)
+    print("滤过：无（固定铝滤过已包含在第一阶段能谱中）", flush=True)
     print(f"探测器：{cfg.matrix}×{cfg.matrix} 像素 × {cfg.pixel_size_mm} mm "
           f"= {cfg.matrix * cfg.pixel_size_mm:.1f}×{cfg.matrix * cfg.pixel_size_mm:.1f} mm，"
           f"{DETECTOR_MATERIAL} {DETECTOR_THICKNESS_MM} mm", flush=True)
@@ -550,22 +616,15 @@ def main() -> int:
             if not c.startswith("/vis/scene/add/axes")
             and not c.startswith("/vis/scene/add/text")
         ]
-        print(f"可视化：{cfg.visu}（Qt，已隐藏 world box 和坐标轴）", flush=True)
+        print("可视化：Qt（已隐藏 world box 和坐标轴）；窗口打开后由终端手动发射", flush=True)
 
-        # Gate 10 的 Qt 窗口是 viewer，没有“点击发射”按钮；/run/beamOn 必须
-        # 放在 visu_commands 末尾（viewer 创建后执行），轨迹才会实时画进窗口。
-        if cfg.visu == "tracks":
-            n_events = max(1, min(int(cfg.n_primaries), 100))
-            sim.visu_commands = list(sim.visu_commands) + [
-                "/vis/scene/endOfEventAction accumulate 100",
-                "/vis/scene/add/trajectories smooth",
-                f"/run/beamOn {n_events}",
-            ]
-            print(f"\n可视化：Qt 窗口打开期间发射 {n_events} 个事件，轨迹逐条累积显示。"
-                  "关闭窗口后脚本继续跑完并保存 edep 结果。", flush=True)
-        else:
-            print("\n可视化：Qt 窗口显示几何（鼠标左键旋转/滚轮缩放/中键平移）。"
-                  "看轨迹请用 --tracks；关闭窗口后脚本才继续跑完。", flush=True)
+        # 单一可视模式：窗口打开后由 _view_hook 在终端手动触发 /run/beamOn，
+        # 轨迹累积显示，输入 q 退出后结束。
+        sim.init_only = True
+        sim.user_hook_after_init = _view_hook
+        print("\n在**终端**里操作：回车=发射 1 个；输入整数 N=发射 N 个；q=结束。\n"
+              "（每次发射是一个独立 run，轨迹累积显示；本模式仅用于看轨迹，不汇总 edep）",
+              flush=True)
 
     if chunked:
         clean_chunk_outputs(out_dir)
@@ -590,6 +649,11 @@ def main() -> int:
     else:
         sim.run(start_new_process=False)
     elapsed = time.time() - t0
+
+    if cfg.visu == "view":
+        print("-" * 72, flush=True)
+        print("可视化结束（仅用于查看轨迹，未汇总/保存 edep 结果）。", flush=True)
+        return 0
 
     # --- 取回沉积能量 ------------------------------------------------------
     edep_path = os.path.join(out_dir, "edep.mhd")
@@ -623,8 +687,8 @@ def main() -> int:
     if os.path.exists(png):
         print(f"预览图            : {png}", flush=True)
     print("-" * 72, flush=True)
-    print("提示：韧致辐射光子产额约 1e-2/电子，且向各向发射（前向集中），"
-          "只有很小立体角进入探测器；成像需把 --n 提到 1e7~1e8。", flush=True)
+    print("提示：本阶段为纯光子输运，按能谱抽样能量、前向锥内均匀发射；"
+          "锥半张角由探测器半对角/SDD 决定，已覆盖整个探测器。", flush=True)
     return 0
 
 
