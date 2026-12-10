@@ -1,0 +1,13 @@
+ObjectType = Image
+NDims = 3
+BinaryData = True
+BinaryDataByteOrderMSB = False
+CompressedData = False
+TransformMatrix = 1 0 0 0 1 0 0 0 1
+Offset = -214.56889999999999 -214.56889999999999 0
+CenterOfRotation = 0 0 0
+AnatomicalOrientation = RAI
+ElementSpacing = 0.83979999999999999 0.83979999999999999 0.59999999999999998
+DimSize = 512 512 1
+ElementType = MET_DOUBLE
+ElementDataFile = edep.raw

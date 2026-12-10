@@ -1,0 +1,35 @@
+{
+    "metadata_version": 1,
+    "actor_name": "near_plane_ps",
+    "actor_type": "PhaseSpaceActor",
+    "actor_output_name": "root_output",
+    "root_output_path": "/home/ldx/gate_project/spec_120kev/plane_gamma.root",
+    "requested_attributes": [
+        "ParticleName",
+        "KineticEnergy",
+        "Position",
+        "Direction",
+        "EventID"
+    ],
+    "skipped_attributes": null,
+    "expected_on_disk": true,
+    "root_file_written": true,
+    "number_of_entries": null,
+    "trees": [
+        {
+            "tree_name": "near_plane_ps",
+            "branches": {
+                "Direction_X": "float64",
+                "Direction_Y": "float64",
+                "Direction_Z": "float64",
+                "EventID": "int32",
+                "KineticEnergy": "float64",
+                "ParticleName": "string",
+                "Position_X": "float64",
+                "Position_Y": "float64",
+                "Position_Z": "float64"
+            }
+        }
+    ],
+    "merge_sources": []
+}

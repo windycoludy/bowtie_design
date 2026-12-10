@@ -1,0 +1,47 @@
+{
+  "elapsed_s": 7670.2,
+  "n_primaries": 2000000000,
+  "energy_keV": 120.0,
+  "target_material": "G4_W",
+  "target_angle_deg": 12.0,
+  "sod_mm": 2390.0,
+  "sdd_mm": 3380.0,
+  "coordinate_origin": "water_cylinder_center",
+  "target_face_center_z_mm": -2390.0,
+  "target_center_x_mm": 0.5197792270443983,
+  "target_z_mm": -2392.4453690018345,
+  "target_normal": [
+    -0.20791169081775931,
+    0.0,
+    0.9781476007338056
+  ],
+  "water_cylinder_z_mm": 0.0,
+  "detector_z_mm": 990.0,
+  "magnification": 1.414,
+  "pixel_size_mm": 0.8398,
+  "matrix": [
+    512,
+    512
+  ],
+  "detector_material": "G4_CESIUM_IODIDE",
+  "detector_thickness_mm": 0.6,
+  "aluminum_filter_material": "G4_Al",
+  "aluminum_filter_thickness_mm": 0.8,
+  "aluminum_filter_offset_from_target_mm": 40.0,
+  "aluminum_filter_z_mm": -2350.0,
+  "electron_spot_mm": 0.7,
+  "total_edep_MeV": 331.25702389932377,
+  "total_edep_J": 5.307322635398761e-11,
+  "mean_edep_MeV_per_pixel": 0.0012636452632878257,
+  "max_edep_MeV": 0.1832641791371528,
+  "hit_pixels": 8686,
+  "hit_fraction": 0.03313446044921875,
+  "MeV_per_primary": 1.6562851194966187e-07,
+  "run_mode": "single",
+  "platform_max_primaries_per_run": 2147483647,
+  "max_primaries_per_run": 2147483647,
+  "n_chunks": 1,
+  "chunk_sizes": [
+    2000000000
+  ]
+}

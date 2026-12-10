@@ -1,0 +1,13 @@
+{
+  "energy_keV": 120.0,
+  "n_primaries": 2000000000,
+  "threads": 7,
+  "sod_mm": 2390.0,
+  "sdd_mm": 3380.0,
+  "phantom_radius_mm": 100.0,
+  "matrix": 512,
+  "pixel_size_mm": 0.8398,
+  "visu": "off",
+  "output_dir": "/home/ldx/gate_project/200mm",
+  "max_primaries_per_run": 0
+}

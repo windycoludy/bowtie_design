@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 大数据/仿真产物（如需纳入版本管理，删除对应行即可）
+200mm/edep.raw
+200mm/edep.npy
+spec_120kev/plane_gamma.root
+
+# 备份文件
+*.bak
+*.bak_*
+
+# 编辑器 / 系统
+.vscode/
+*.swp
+Thumbs.db
+.DS_Store

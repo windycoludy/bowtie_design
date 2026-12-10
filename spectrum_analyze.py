@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+第二阶段：读取 ROOT，分析近距能谱平面数据
+============================================
+
+本阶段只消费第一阶段生成的 ROOT 相空间数据，不再运行 Geant4：
+
+  raw/plane_gamma.root            （也兼容旧的平铺 plane_gamma.root）
+  raw/config.json                 （也兼容旧的平铺 config.json）
+  raw/run_summary.json            （可选，用于补充运行耗时等信息）
+
+输出：
+
+  report.md                       人类可读的分析报告（文字结论 + 图表链接）
+  figures/fluence_position.png    能量通量空间分布 + 边缘剖面
+  figures/energy_fluence_2d.png   探测平面 128×128 能量通量图
+  figures/spectra_by_position.png 4×4 分区能谱
+  figures/spectrum_total.png      总能谱
+
+ROOT 是唯一原始真相。不再生成 npy/npz 等需要再用代码转换的中间格式；
+所有数值结论直接由 ROOT 现场计算后写入报告。
+
+参数只从下方 `CONFIG` 修改，不使用命令行参数。
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import sys
+from typing import Any
+
+import numpy as np
+
+# ----------------------------------------------------------------------------
+# 主要参数：只在这里修改，拒绝命令行注入
+# ----------------------------------------------------------------------------
+CONFIG = {
+    "output_dir": "spec_120kev",
+    "plot_bin_width_keV": 6.0,
+    "energy_fluence_bins": 8,
+}
+
+# 新脚本不构建水模，只用其半径判断近平面是否仍在水模之前
+WATER_RADIUS_MM = 100.0
+
+
+def load_json(path: str) -> dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_config(out_dir: str) -> tuple[dict[str, Any], str]:
+    for rel in ("raw/config.json", "config.json"):
+        path = os.path.join(out_dir, rel)
+        if os.path.exists(path):
+            return load_json(path), rel
+    raise FileNotFoundError(
+        f"找不到 config.json：请确认已运行 spectrum_simulate.py，"
+        f"且 CONFIG['output_dir'] 指向 {out_dir}")
+
+
+def load_run_summary(out_dir: str) -> tuple[dict[str, Any] | None, str | None]:
+    for rel in ("raw/run_summary.json", "spectrum_summary.json"):
+        path = os.path.join(out_dir, rel)
+        if os.path.exists(path):
+            return load_json(path), rel
+    return None, None
+
+
+def find_root_files(out_dir: str) -> list[str]:
+    candidates = [
+        os.path.join(out_dir, "raw", "plane_gamma.root"),
+        os.path.join(out_dir, "plane_gamma.root"),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return [path]
+    paths: list[str] = []
+    for pattern in (
+        os.path.join(out_dir, "raw", "jobs", "job*", "output", "plane_gamma.root"),
+        os.path.join(out_dir, "jobs", "job*", "output", "plane_gamma.root"),
+    ):
+        paths.extend(glob.glob(pattern))
+    return sorted(paths)
+
+
+def validate_config(cfg: dict[str, Any]) -> None:
+    if float(cfg.get("n_primaries", 0)) <= 0:
+        raise ValueError("config.json 中 n_primaries 必须 > 0，无法做每电子归一化")
+    if int(cfg.get("regions", 0)) < 1:
+        raise ValueError("regions 必须 >= 1")
+    if float(cfg.get("bin_width_keV", 0)) <= 0:
+        raise ValueError("bin_width_keV 必须 > 0")
+    if float(cfg.get("max_energy_keV", 0)) <= 0:
+        raise ValueError("max_energy_keV 必须 > 0")
+    near_distance = float(cfg.get("near_distance_mm", 0))
+    sod = float(cfg.get("sod_mm", 0))
+    half_angle = float(cfg.get("near_half_angle_deg", 0))
+    if near_distance <= 40.0:
+        raise ValueError("近平面必须放在铝滤片之后")
+    if near_distance >= sod - WATER_RADIUS_MM:
+        raise ValueError("近平面必须放在水模之前")
+    if not 0 < half_angle < 90:
+        raise ValueError("near_half_angle_deg 必须在 (0, 90) 内")
+
+
+def near_plane_geometry(cfg: dict[str, Any]) -> dict[str, np.ndarray | float]:
+    regions = int(cfg["regions"])
+    half = float(cfg["near_distance_mm"]) * np.tan(
+        np.deg2rad(float(cfg["near_half_angle_deg"])))
+    return {
+        "width_mm": 2.0 * half,
+        "half_mm": half,
+        "z_mm": float(cfg["near_distance_mm"]) - float(cfg["sod_mm"]),
+        "region_edges_x_mm": np.linspace(-half, half, regions + 1),
+        "region_edges_y_mm": np.linspace(-half, half, regions + 1),
+    }
+
+
+def iter_gamma_arrays(root_files: list[str]):
+    import uproot
+
+    for path in root_files:
+        with uproot.open(path) as root_file:
+            for key in root_file.keys():
+                obj = root_file[key]
+                if not hasattr(obj, "arrays"):
+                    continue
+                arrays = obj.arrays(library="np")
+                if "ParticleName" not in arrays:
+                    continue
+                names = np.asarray(arrays["ParticleName"], dtype=str)
+                mask = names == "gamma"
+                if not np.any(mask):
+                    continue
+                yield {name: np.asarray(value)[mask] for name, value in arrays.items()}
+
+
+def bin_gamma_events(root_files: list[str], cfg: dict[str, Any],
+                     geo: dict[str, np.ndarray | float]) -> dict[str, Any]:
+    regions = int(cfg["regions"])
+    bin_width = float(cfg["bin_width_keV"])
+    max_energy = float(cfg["max_energy_keV"])
+    n_bins = int(np.ceil(max_energy / bin_width))
+    spectrum = np.zeros((regions, regions, n_bins), dtype=np.float64)
+    x_edges = np.asarray(geo["region_edges_x_mm"], dtype=float)
+    y_edges = np.asarray(geo["region_edges_y_mm"], dtype=float)
+    fluence_x: list[np.ndarray] = []
+    fluence_y: list[np.ndarray] = []
+    fluence_w: list[np.ndarray] = []
+    gamma_count = 0
+    binned_count = 0
+    outside_count = 0
+    energy_overflow = 0
+
+    for arrays in iter_gamma_arrays(root_files):
+        gamma_count += int(len(arrays["ParticleName"]))
+        if "KineticEnergy" not in arrays:
+            continue
+        energy_mev = np.asarray(arrays["KineticEnergy"], dtype=float)
+        energy_kev = energy_mev * 1000.0
+
+        pos_x = pos_y = None
+        for key_x, key_y in (
+            ("Position_X", "Position_Y"),
+            ("PrePosition_X", "PrePosition_Y"),
+            ("PostPosition_X", "PostPosition_Y"),
+        ):
+            if key_x in arrays and key_y in arrays:
+                pos_x = np.asarray(arrays[key_x], dtype=float)
+                pos_y = np.asarray(arrays[key_y], dtype=float)
+                break
+        if pos_x is None:
+            raise RuntimeError("PhaseSpaceActor 输出中没有位置坐标分支")
+
+        ix = np.searchsorted(x_edges, pos_x, side="right") - 1
+        iy = np.searchsorted(y_edges, pos_y, side="right") - 1
+        inside = ((ix >= 0) & (ix < regions) & (iy >= 0) & (iy < regions))
+        outside_count += int(np.count_nonzero(~inside))
+
+        ibin = np.floor(energy_kev / bin_width).astype(int)
+        # 端点能量（恰好等于上限）归入最后一个 bin，避免被误判为溢出
+        ibin[energy_kev >= max_energy] = n_bins - 1
+        valid_energy = (ibin >= 0) & (ibin < n_bins)
+        energy_overflow += int(np.count_nonzero(~valid_energy))
+
+        valid = inside & valid_energy
+        binned_count += int(np.count_nonzero(valid))
+        np.add.at(spectrum, (iy[valid], ix[valid], ibin[valid]), energy_mev[valid])
+
+        fluence_x.append(pos_x[valid])
+        fluence_y.append(pos_y[valid])
+        fluence_w.append(energy_mev[valid])
+
+    edges = np.arange(n_bins + 1, dtype=float) * bin_width
+    return {
+        "spectrum_absolute_MeV": spectrum,
+        "energy_edges_keV": edges,
+        "fluence_x_mm": np.concatenate(fluence_x) if fluence_x else np.array([]),
+        "fluence_y_mm": np.concatenate(fluence_y) if fluence_y else np.array([]),
+        "fluence_weights_MeV": np.concatenate(fluence_w) if fluence_w else np.array([]),
+        "gamma_count": gamma_count,
+        "binned_count": binned_count,
+        "outside_count": outside_count,
+        "energy_overflow": energy_overflow,
+    }
+
+
+def save_figures(spectrum: np.ndarray, edges: np.ndarray,
+                 x_edges: np.ndarray, y_edges: np.ndarray,
+                 fluence_x: np.ndarray, fluence_y: np.ndarray,
+                 fluence_weights: np.ndarray,
+                 figures_dir: str, plot_bin_width_keV: float,
+                 energy_fluence_bins: int) -> list[str]:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    xc = 0.5 * (x_edges[:-1] + x_edges[1:])
+    yc = 0.5 * (y_edges[:-1] + y_edges[1:])
+    fluence = spectrum.sum(axis=2)
+    paths: list[str] = []
+
+    # 图1：通量空间分布 + 边缘剖面
+    fig = plt.figure(figsize=(8.6, 6.4))
+    gs = fig.add_gridspec(
+        2, 2,
+        width_ratios=(5, 1.2),
+        height_ratios=(1, 5),
+        wspace=0.06,
+        hspace=0.06,
+    )
+    axm = fig.add_subplot(gs[1, 0])
+    axt = fig.add_subplot(gs[0, 0], sharex=axm)
+    axr = fig.add_subplot(gs[1, 1], sharey=axm)
+    im = axm.pcolormesh(x_edges, y_edges, fluence, cmap="inferno", shading="flat")
+    axm.set_xlabel("X (mm)")
+    axm.set_ylabel("Y (mm)")
+    axt.plot(xc, fluence.sum(axis=0), color="black", lw=1.2)
+    axt.set_ylabel("Σy F")
+    axt.tick_params(labelbottom=False)
+    axr.plot(fluence.sum(axis=1), yc, color="black", lw=1.2)
+    axr.set_xlabel("Σx F")
+    axr.tick_params(labelleft=False)
+    fig.colorbar(im, ax=axr, label="Energy fluence (MeV/e⁻)")
+    path = os.path.join(figures_dir, "fluence_position.png")
+    fig.savefig(path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    paths.append(path)
+
+    # 图2：探测平面能量通量二维图，X/Y 为物理坐标
+    fig, ax = plt.subplots(figsize=(7.6, 6.4))
+    _, _, _, img = ax.hist2d(
+        fluence_x, fluence_y,
+        bins=energy_fluence_bins,
+        range=[[x_edges[0], x_edges[-1]], [y_edges[0], y_edges[-1]]],
+        weights=fluence_weights,
+        cmap="viridis",
+    )
+    ax.set_xlabel("X (mm)")
+    ax.set_ylabel("Y (mm)")
+    ax.set_title(
+        f"Energy fluence on detection plane, "
+        f"{energy_fluence_bins}×{energy_fluence_bins} bins")
+    fig.colorbar(img, ax=ax, label="Energy fluence (MeV/e⁻/bin)")
+    fig.tight_layout()
+    path = os.path.join(figures_dir, "energy_fluence_2d.png")
+    fig.savefig(path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    paths.append(path)
+
+    # 图3：分区能谱，按指定显示 bin 宽合并原始 bin 以降低噪声
+    raw_width = float(edges[1] - edges[0])
+    max_energy = float(edges[-1])
+    if plot_bin_width_keV <= 0:
+        raise ValueError("绘图 bin 宽必须 > 0 keV")
+    if plot_bin_width_keV + 1e-9 < raw_width:
+        raise ValueError(
+            f"绘图 bin 宽 {plot_bin_width_keV:g} keV 不能小于原始 bin 宽 {raw_width:g} keV")
+    raw_centers = 0.5 * (edges[:-1] + edges[1:])
+    n_new = int(np.ceil(max_energy / plot_bin_width_keV))
+    new_edges = np.arange(n_new + 1, dtype=float) * plot_bin_width_keV
+    new_edges[-1] = max_energy
+    group = np.minimum((raw_centers / plot_bin_width_keV).astype(int), n_new - 1)
+    assign = np.zeros((len(raw_centers), n_new), dtype=float)
+    assign[np.arange(len(raw_centers)), group] = 1.0
+    rebinned = spectrum @ assign
+    rebinned_centers = 0.5 * (new_edges[:-1] + new_edges[1:])
+    regions = spectrum.shape[0]
+    fig, axs = plt.subplots(regions, regions, figsize=(12, 9),
+                            sharex=True, sharey=True, squeeze=False)
+    for iy in range(regions):
+        for ix in range(regions):
+            ax = axs[regions - 1 - iy, ix]
+            ax.plot(rebinned_centers, rebinned[iy, ix], lw=1.2)
+            ax.text(
+                0.03, 0.82,
+                f"x={xc[ix]:.1f}, y={yc[iy]:.1f} mm",
+                transform=ax.transAxes,
+                fontsize=7,
+            )
+            ax.grid(alpha=0.25, lw=0.5)
+            ax.set_ylim(bottom=0)
+    for ax in axs[-1, :]:
+        ax.set_xlabel("Energy (keV)")
+    for ax in axs[:, 0]:
+        ax.set_ylabel("Energy fluence (MeV/e⁻/bin)")
+    fig.suptitle(
+        f"Energy spectra by position, {plot_bin_width_keV:g} keV/bin", fontsize=13)
+    fig.tight_layout()
+    path = os.path.join(figures_dir, "spectra_by_position.png")
+    fig.savefig(path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    paths.append(path)
+
+    # 图4：总谱，保留原始能量分辨率
+    total = spectrum.sum(axis=(0, 1))
+    fig, ax = plt.subplots(figsize=(7.2, 4.2))
+    ax.step(centers, total, where="mid", lw=1.5)
+    ax.set_xlabel("Energy (keV)")
+    ax.set_ylabel("Energy fluence (MeV/e⁻/bin)")
+    ax.set_title("Total energy spectrum")
+    ax.grid(alpha=0.3, lw=0.5)
+    fig.tight_layout()
+    path = os.path.join(figures_dir, "spectrum_total.png")
+    fig.savefig(path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    paths.append(path)
+
+    return paths
+
+
+def save_report(out_dir: str, cfg: dict[str, Any],
+                run_summary: dict[str, Any] | None,
+                config_source: str, run_summary_source: str | None,
+                root_files: list[str], n_primaries: int,
+                gamma_count: int, binned_count: int,
+                outside_count: int, energy_overflow: int,
+                spectrum: np.ndarray, edges: np.ndarray,
+                x_edges: np.ndarray, y_edges: np.ndarray,
+                total_absolute: float, plot_bin_width_keV: float,
+                energy_fluence_bins: int) -> str:
+    fluence = spectrum.sum(axis=2)
+    xc = 0.5 * (x_edges[:-1] + x_edges[1:])
+    yc = 0.5 * (y_edges[:-1] + y_edges[1:])
+    total_per_e = total_absolute / float(n_primaries)
+    yield_per_e = gamma_count / float(n_primaries)
+    mean_kev = 1000.0 * total_absolute / gamma_count if gamma_count else 0.0
+    rel_stat = 1.0 / np.sqrt(gamma_count) if gamma_count else 0.0
+
+    max_iy, max_ix = np.unravel_index(int(np.argmax(fluence)), fluence.shape)
+    min_iy, min_ix = np.unravel_index(int(np.argmin(fluence)), fluence.shape)
+    max_value = float(fluence[max_iy, max_ix])
+    min_value = float(fluence[min_iy, min_ix])
+    ratio = max_value / min_value if min_value > 0 else float("inf")
+    plane_size = float(x_edges[-1] - x_edges[0])
+
+    if gamma_count:
+        headline = (
+            f"本次模拟发射 {n_primaries:,} 个 {float(cfg['energy_keV']):g} keV 电子，"
+            f"近平面记录到 {gamma_count:,} 个 gamma，产额为 "
+            f"{yield_per_e:.3g} gamma/e⁻；到达平面的平均光子能量约 "
+            f"{mean_kev:.1f} keV，累计能量通量为 {total_per_e:.3g} MeV/e⁻。"
+            f"全局计数的统计不确定度约 {rel_stat:.1%}。"
+        )
+    else:
+        headline = (
+            f"本次模拟发射 {n_primaries:,} 个电子，但近平面没有记录到 gamma；"
+            "本报告中的通量和能谱均为零。"
+        )
+
+    lines = [
+        "# 近距能谱平面分析结果",
+        "",
+        "## 结论",
+        "",
+        headline,
+        "",
+        f"能量通量最高的分区位于 x={xc[max_ix]:+.2f} mm、y={yc[max_iy]:+.2f} mm，"
+        f"为 {max_value:.3g} MeV/e⁻；最低分区位于 x={xc[min_ix]:+.2f} mm、"
+        f"y={yc[min_iy]:+.2f} mm，为 {min_value:.3g} MeV/e⁻，高低比约 {ratio:.2f}。",
+        "",
+        "## 模拟条件",
+        "",
+        f"- 电子能量：{float(cfg['energy_keV']):g} keV",
+        f"- 电子数：{n_primaries:,}",
+        f"- 近平面距焦点：{float(cfg['near_distance_mm']):g} mm",
+        f"- 近平面半张角：{float(cfg['near_half_angle_deg']):.6f}°",
+        f"- 近平面尺寸：{plane_size:.4f} × {plane_size:.4f} mm",
+        f"- 空间分区：{int(cfg['regions'])}×{int(cfg['regions'])}",
+        f"- 能谱范围：0–{float(cfg['max_energy_keV']):g} keV，"
+        f"{float(cfg['bin_width_keV']):g} keV/bin",
+        f"- 分区谱绘图 bin 宽：{plot_bin_width_keV:g} keV/bin"
+        f"（原始 {float(cfg['bin_width_keV']):g} keV/bin）",
+        f"- 探测平面能量通量二维图：{energy_fluence_bins}×{energy_fluence_bins} bin",
+        "",
+        "## 图表",
+        "",
+        "![通量空间分布](figures/fluence_position.png)",
+        "",
+        "左侧为各分区能量通量，顶部和右侧为边缘剖面。",
+        "",
+        "![探测平面能量通量二维图](figures/energy_fluence_2d.png)",
+        "",
+        "横坐标为探测平面 X (mm)，纵坐标为 Y (mm)，"
+        f"共 {energy_fluence_bins}×{energy_fluence_bins} 个 bin，"
+        "颜色为每入射电子的能量通量（MeV/e⁻/bin）。",
+        "",
+        "![分区能谱](figures/spectra_by_position.png)",
+        "",
+        f"每个子图对应一个空间分区，能量轴按 {plot_bin_width_keV:g} keV/bin 显示，"
+        "以降低统计噪声。",
+        "",
+        "![总能谱](figures/spectrum_total.png)",
+        "",
+        "总能谱保留原始能量分辨率。",
+        "",
+        "## 各分区能量通量",
+        "",
+        "单位：MeV/e⁻。行为 y 坐标，列为 x 坐标。",
+        "",
+        "| y (mm) | " + " | ".join(f"x={v:+.2f}" for v in xc) + " |",
+        "| --- | " + " | ".join("---" for _ in xc) + " |",
+    ]
+    for iy in reversed(range(len(yc))):
+        cells = [f"{fluence[iy, ix]:.3g}" for ix in range(len(xc))]
+        lines.append(f"| {yc[iy]:+.2f} | " + " | ".join(cells) + " |")
+
+    lines.extend([
+        "",
+        "## 诊断",
+        "",
+        f"- gamma 穿越事件：{gamma_count:,}",
+        f"- 成功分箱：{binned_count:,}",
+        f"- 落在近平面外：{outside_count:,}",
+        f"- 能量越界：{energy_overflow:,}",
+    ])
+    if run_summary and "killed_particles" in run_summary:
+        lines.append(f"- 近平面后终止粒子：{int(run_summary['killed_particles']):,}")
+    if run_summary and "elapsed_s" in run_summary:
+        lines.append(f"- 仿真耗时：{run_summary['elapsed_s']} s")
+
+    lines.extend([
+        "",
+        "## 数据来源",
+        "",
+        "- 原始相空间数据：ROOT，是唯一原始真相；本报告所有数值和图片均现场由其计算。",
+        f"- 配置文件：{config_source}",
+    ])
+    if run_summary_source:
+        lines.append(f"- 运行元数据：{run_summary_source}")
+    for path in root_files:
+        lines.append(f"- ROOT：{os.path.relpath(path, out_dir)}")
+    lines.extend([
+        "",
+        "最终产物只有本 `report.md` 与 `figures/` 中的图片；"
+        "不生成需要再次用代码转换的 npy/npz 中间文件。",
+        "",
+    ])
+
+    path = os.path.join(out_dir, "report.md")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return path
+
+
+def main() -> int:
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    out_dir = os.path.abspath(os.path.join(script_dir, CONFIG["output_dir"]))
+    figures_dir = os.path.join(out_dir, "figures")
+    os.makedirs(figures_dir, exist_ok=True)
+
+    cfg, config_source = load_config(out_dir)
+    run_summary, run_summary_source = load_run_summary(out_dir)
+    validate_config(cfg)
+    geo = near_plane_geometry(cfg)
+    root_files = find_root_files(out_dir)
+    if not root_files:
+        print("[note] 没有找到 plane_gamma.root；将按零计数生成分析输出。", flush=True)
+
+    energy_fluence_bins = int(CONFIG["energy_fluence_bins"])
+    result = bin_gamma_events(root_files, cfg, geo)
+    n_primaries = int(cfg["n_primaries"])
+    spectrum_absolute = result["spectrum_absolute_MeV"]
+    spectrum = spectrum_absolute / float(n_primaries)
+    fluence_weights = result["fluence_weights_MeV"] / float(n_primaries)
+    total_absolute = float(spectrum_absolute.sum())
+    gamma_count = int(result["gamma_count"])
+    x_edges = np.asarray(geo["region_edges_x_mm"], dtype=float)
+    y_edges = np.asarray(geo["region_edges_y_mm"], dtype=float)
+
+    figure_paths = save_figures(
+        spectrum,
+        result["energy_edges_keV"],
+        x_edges,
+        y_edges,
+        result["fluence_x_mm"],
+        result["fluence_y_mm"],
+        fluence_weights,
+        figures_dir,
+        float(CONFIG["plot_bin_width_keV"]),
+        energy_fluence_bins,
+    )
+    report_path = save_report(
+        out_dir,
+        cfg,
+        run_summary,
+        config_source,
+        run_summary_source,
+        root_files,
+        n_primaries,
+        gamma_count,
+        int(result["binned_count"]),
+        int(result["outside_count"]),
+        int(result["energy_overflow"]),
+        spectrum,
+        result["energy_edges_keV"],
+        x_edges,
+        y_edges,
+        total_absolute,
+        float(CONFIG["plot_bin_width_keV"]),
+        energy_fluence_bins,
+    )
+
+    print("=" * 72, flush=True)
+    print("[stage 2/2] 分析完成", flush=True)
+    print(f"gamma 穿越事件    : {gamma_count:,}", flush=True)
+    print(f"产额              : {gamma_count / float(n_primaries):.6g} gamma/e⁻", flush=True)
+    print(f"总能量通量        : {total_absolute / float(n_primaries):.6g} MeV/e⁻", flush=True)
+    if gamma_count:
+        print(f"平均光子能量      : {1000.0 * total_absolute / gamma_count:.3f} keV", flush=True)
+    print(f"分析报告          : {report_path}", flush=True)
+    for path in figure_paths:
+        print(f"图                : {path}", flush=True)
+    print("未生成 npy/npz；最终产物为人类可读的报告和图表。", flush=True)
+    print("=" * 72, flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

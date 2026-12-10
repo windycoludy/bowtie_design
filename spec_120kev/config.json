@@ -1,0 +1,14 @@
+{
+  "energy_keV": 120.0,
+  "n_primaries": 2100000000,
+  "threads": 10,
+  "sod_mm": 2390.0,
+  "near_distance_mm": 100.0,
+  "near_half_angle_deg": 3.639461342254748,
+  "regions": 4,
+  "bin_width_keV": 2.0,
+  "max_energy_keV": 120.0,
+  "max_primaries_per_run": 0,
+  "kill_after_plane": true,
+  "output_dir": "/home/ldx/gate_project/spec_120kev"
+}
