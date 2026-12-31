@@ -35,10 +35,10 @@ def load_downstream_profile(csv_path: Path):
     entry_y = np.array([float(row["filter_entry_y_mm"]) for row in rows])
     exit_y = np.array([float(row["filter_exit_y_mm"]) for row in rows])
     thickness = np.array(
-        [float(row["smooth_spline_downstream_thickness_mm"]) for row in rows]
+        [float(row["downstream_thickness_mm"]) for row in rows]
     )
     ray_path_csv = np.array(
-        [float(row["spline_ray_path_length_mm"]) for row in rows]
+        [float(row["ray_path_mm"]) for row in rows]
     )
 
     # 下游面横坐标是出射点 y_exit；对称化逻辑与原脚本 fit_smooth_spline_profile 一致。
@@ -125,15 +125,22 @@ def plot_signals(offsets, before, after, diameter_mm: float, output_path: Path):
     reference = float(np.mean(before[center_indices]))
     before_relative = before / reference
     after_relative = after / reference
+    before_center_max = float(np.max(before_relative / np.mean(before_relative[center_indices]) ))
+    after_center_max = float(np.mean( np.max(after_relative)/after_relative[center_indices]) )
 
-    figure, axes = plt.subplots(figsize=(10.0, 5.0))
-    axes.plot(offsets, before_relative, color="tab:blue", linewidth=1.4, label="不加滤波器")
-    axes.plot(offsets, after_relative, color="tab:orange", linewidth=1.4, label="加滤波器")
+    figure, axes = plt.subplots(figsize=(7.0, 5.0))
+    axes.plot(
+        offsets, before_relative, color="tab:blue", linewidth=1.4,
+        label=f"不加滤波器（中心/最大={before_center_max:.3f}）")
+    axes.plot(
+        offsets, after_relative, color="tab:orange", linewidth=1.4,
+        label=f"加滤波器（中心/最大={after_center_max:.3f}）")
     axes.set_xlabel("探测器位置 (mm)")
-    axes.set_ylabel("相对中心信号（不加滤波器中心 = 1）")
+    axes.set_ylabel("相对中心信号（不加滤波器中心 = 1，对数）")
     axes.set_title(f"水圆柱 Ø{diameter_mm:g} mm：加/不加 bowtie 的探测器信号")
+    # axes.set_yscale("log")
     axes.xaxis.set_major_locator(MaxNLocator(7))
-    axes.grid(alpha=0.3)
+    axes.grid(True, which="both", alpha=0.3)
     axes.legend(loc="upper right")
     figure.tight_layout()
     figure.savefig(output_path, dpi=PLOT_DPI)

@@ -6,9 +6,12 @@ __pycache__/
 venv/
 
 # 大数据/仿真产物（如需纳入版本管理，删除对应行即可）
-200mm/edep.raw
+edep.raw
 200mm/edep.npy
 spec_120kev/plane_gamma.root
+
+# 可视化临时输出
+view_output/
 
 # 备份文件
 *.bak

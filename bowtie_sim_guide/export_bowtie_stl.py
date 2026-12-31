@@ -31,6 +31,8 @@ PROFILE_CSV_NAME = "bowtie_smooth_profile.csv"
 OUTPUT_STL_PREFIX = "bowtie_gate_z_L"
 # 垂直于 bowtie 截面的实体挤出全长，单位 mm；用户可改，文件名会跟随。
 EXTRUSION_LENGTH_MM = 40.0
+# 侧向余量：最外通道的出射点正好落在实体边界上，直接切断会让它擦侧壁。
+EDGE_MARGIN_MM = 4.0
 STL_HEADER_ASCII = "bowtie STL, mm, local upstream Z=0, design x->GATE Z"
 EDGE_DECIMALS = 5
 MIN_TRIANGLE_AREA_MM2 = 1e-10
@@ -45,7 +47,7 @@ def read_profile(csv_path: Path) -> tuple[np.ndarray, np.ndarray]:
         raise ValueError(f"轮廓 CSV 为空：{csv_path}")
     lateral_mm = np.array([float(row["filter_exit_y_mm"]) for row in rows], dtype=float)
     thickness_mm = np.array(
-        [float(row["smooth_spline_downstream_thickness_mm"]) for row in rows], dtype=float
+        [float(row["downstream_thickness_mm"]) for row in rows], dtype=float
     )
     if not np.all(np.isfinite(lateral_mm)) or not np.all(np.isfinite(thickness_mm)):
         raise ValueError("轮廓 CSV 含非有限数值。")
@@ -57,6 +59,8 @@ def read_profile(csv_path: Path) -> tuple[np.ndarray, np.ndarray]:
     thickness_counts = np.bincount(inverse_indices)
     y_mm = unique_y_mm
     thickness_mm = thickness_sums_mm / thickness_counts
+    y_mm = np.concatenate(([y_mm[0] - EDGE_MARGIN_MM], y_mm, [y_mm[-1] + EDGE_MARGIN_MM]))
+    thickness_mm = np.concatenate(([thickness_mm[0]], thickness_mm, [thickness_mm[-1]]))
     if y_mm.size < 2:
         raise ValueError("轮廓点不足，无法构造实体。")
     return y_mm, thickness_mm

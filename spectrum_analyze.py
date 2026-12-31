@@ -7,7 +7,6 @@
 本阶段只消费第一阶段生成的 ROOT 相空间数据，不再运行 Geant4：
 
   raw/plane_gamma.root            （也兼容旧的平铺 plane_gamma.root）
-  raw/config.json                 （也兼容旧的平铺 config.json）
   raw/run_summary.json            （可选，用于补充运行耗时等信息）
 
 输出：
@@ -22,7 +21,8 @@
 ROOT 是唯一原始真相。不再生成 npy/npz 等需要再用代码转换的中间格式；
 所有数值结论直接由 ROOT 现场计算后写入报告。
 
-参数只从下方 `CONFIG` 修改，不使用命令行参数。
+参数只从下方 `CONFIG` 修改，不使用命令行参数。核心参数显式写在本文件，
+不从任何 json 读取；需与 `spectrum_simulate.py` 的 `CONFIG` 保持一致。
 """
 
 from __future__ import annotations
@@ -36,10 +36,17 @@ from typing import Any
 import numpy as np
 
 # ----------------------------------------------------------------------------
-# 主要参数：只在这里修改，拒绝命令行注入
+# 主要参数：只在这里修改，拒绝命令行与 json 注入；需与 spectrum_simulate.py 的 CONFIG 一致
 # ----------------------------------------------------------------------------
 CONFIG = {
-    "output_dir": "spec_120kev",
+    "output_dir": "../spec_100kev",
+    "energy_keV": 100.0,
+    "n_primaries": 1_200_000_000,
+    "sod_mm": 2390.0,
+    "near_distance_mm": 100.0,
+    "near_half_angle_deg": 3.639461342254748,
+    "regions": 4,
+    "bin_width_keV": 2.0,
     "plot_bin_width_keV": 3.0,
     "energy_fluence_bins": 4,
 }
@@ -53,16 +60,6 @@ def load_json(path: str) -> dict[str, Any]:
         return json.load(f)
 
 
-def load_config(out_dir: str) -> tuple[dict[str, Any], str]:
-    for rel in ("raw/config.json", "config.json"):
-        path = os.path.join(out_dir, rel)
-        if os.path.exists(path):
-            return load_json(path), rel
-    raise FileNotFoundError(
-        f"找不到 config.json：请确认已运行 spectrum_simulate.py，"
-        f"且 CONFIG['output_dir'] 指向 {out_dir}")
-
-
 def load_run_summary(out_dir: str) -> tuple[dict[str, Any] | None, str | None]:
     for rel in ("raw/run_summary.json", "spectrum_summary.json"):
         path = os.path.join(out_dir, rel)
@@ -72,34 +69,27 @@ def load_run_summary(out_dir: str) -> tuple[dict[str, Any] | None, str | None]:
 
 
 def find_root_files(out_dir: str) -> list[str]:
-    candidates = [
-        os.path.join(out_dir, "raw", "plane_gamma.root"),
-        os.path.join(out_dir, "plane_gamma.root"),
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            return [path]
     paths: list[str] = []
     for pattern in (
-        os.path.join(out_dir, "raw", "jobs", "job*", "output", "plane_gamma.root"),
-        os.path.join(out_dir, "jobs", "job*", "output", "plane_gamma.root"),
+        os.path.join(out_dir, "raw", "plane_gamma*.root"),
+        os.path.join(out_dir, "plane_gamma*.root"),
+        os.path.join(out_dir, "raw", "jobs", "job*", "output", "plane_gamma*.root"),
+        os.path.join(out_dir, "jobs", "job*", "output", "plane_gamma*.root"),
     ):
         paths.extend(glob.glob(pattern))
     return sorted(paths)
 
 
-def validate_config(cfg: dict[str, Any]) -> None:
-    if float(cfg.get("n_primaries", 0)) <= 0:
-        raise ValueError("config.json 中 n_primaries 必须 > 0，无法做每电子归一化")
-    if int(cfg.get("regions", 0)) < 1:
-        raise ValueError("regions 必须 >= 1")
-    if float(cfg.get("bin_width_keV", 0)) <= 0:
-        raise ValueError("bin_width_keV 必须 > 0")
-    if float(cfg.get("max_energy_keV", 0)) <= 0:
-        raise ValueError("max_energy_keV 必须 > 0")
-    near_distance = float(cfg.get("near_distance_mm", 0))
-    sod = float(cfg.get("sod_mm", 0))
-    half_angle = float(cfg.get("near_half_angle_deg", 0))
+def validate_config() -> None:
+    if float(CONFIG["n_primaries"]) <= 0:
+        raise ValueError("CONFIG['n_primaries'] 必须 > 0，无法做每电子归一化")
+    if int(CONFIG["regions"]) < 1:
+        raise ValueError("CONFIG['regions'] 必须 >= 1")
+    if float(CONFIG["bin_width_keV"]) <= 0:
+        raise ValueError("CONFIG['bin_width_keV'] 必须 > 0")
+    near_distance = float(CONFIG["near_distance_mm"])
+    sod = float(CONFIG["sod_mm"])
+    half_angle = float(CONFIG["near_half_angle_deg"])
     if near_distance <= 40.0:
         raise ValueError("近平面必须放在铝滤片之后")
     if near_distance >= sod - WATER_RADIUS_MM:
@@ -108,14 +98,14 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ValueError("near_half_angle_deg 必须在 (0, 90) 内")
 
 
-def near_plane_geometry(cfg: dict[str, Any]) -> dict[str, np.ndarray | float]:
-    regions = int(cfg["regions"])
-    half = float(cfg["near_distance_mm"]) * np.tan(
-        np.deg2rad(float(cfg["near_half_angle_deg"])))
+def near_plane_geometry() -> dict[str, np.ndarray | float]:
+    regions = int(CONFIG["regions"])
+    half = float(CONFIG["near_distance_mm"]) * np.tan(
+        np.deg2rad(float(CONFIG["near_half_angle_deg"])))
     return {
         "width_mm": 2.0 * half,
         "half_mm": half,
-        "z_mm": float(cfg["near_distance_mm"]) - float(cfg["sod_mm"]),
+        "z_mm": float(CONFIG["near_distance_mm"]) - float(CONFIG["sod_mm"]),
         "region_edges_x_mm": np.linspace(-half, half, regions + 1),
         "region_edges_y_mm": np.linspace(-half, half, regions + 1),
     }
@@ -140,11 +130,11 @@ def iter_gamma_arrays(root_files: list[str]):
                 yield {name: np.asarray(value)[mask] for name, value in arrays.items()}
 
 
-def bin_gamma_events(root_files: list[str], cfg: dict[str, Any],
+def bin_gamma_events(root_files: list[str],
                      geo: dict[str, np.ndarray | float]) -> dict[str, Any]:
-    regions = int(cfg["regions"])
-    bin_width = float(cfg["bin_width_keV"])
-    max_energy = float(cfg["max_energy_keV"])
+    regions = int(CONFIG["regions"])
+    bin_width = float(CONFIG["bin_width_keV"])
+    max_energy = float(CONFIG["energy_keV"])
     n_bins = int(np.ceil(max_energy / bin_width))
     spectrum = np.zeros((regions, regions, n_bins), dtype=np.float64)
     counts = np.zeros((regions, regions, n_bins), dtype=np.float64)
@@ -371,9 +361,36 @@ def export_spectrum_txt(counts_3d: np.ndarray, edges_keV: np.ndarray,
     return path, int(weights.size)
 
 
-def save_report(out_dir: str, cfg: dict[str, Any],
+def export_xcist_dat(counts_3d: np.ndarray, edges_keV: np.ndarray,
+                     out_dir: str, energy_keV: float) -> tuple[str, int]:
+    """导出 xcist 同款统一能谱 .dat（供 xray_water_cylinder.py 加载）。
+
+    格式：首行空行、第 2 行 bin 数、之后每行 ``能量keV,归一化权重``
+    （%.6e，权重和为 1），末行 ``0.000000e+00``。
+    能量取 bin 中心（bin_width/2 起，步长 bin_width，至 energy_keV），
+    仅保留计数非零的 bin，与 tungsten_tar12_al0.8_120kV.dat 一致。
+    """
+    total_counts = counts_3d.sum(axis=(0, 1))
+    centers_keV = 0.5 * (edges_keV[:-1] + edges_keV[1:])
+    mask = total_counts > 0
+    if not np.any(mask):
+        raise RuntimeError("能谱没有任何计数，无法导出 xcist 能谱")
+    energies = centers_keV[mask]
+    weights = total_counts[mask] / float(total_counts[mask].sum())
+    filename = f"tungsten_tar12_al0.8_{energy_keV:g}kV.dat"
+    path = os.path.join(out_dir, filename)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n")
+        f.write(f"{energies.size}\n")
+        for energy, weight in zip(energies, weights):
+            f.write(f"{energy:.6e},{weight:.6e}\n")
+        f.write("0.000000e+00\n")
+    return path, int(energies.size)
+
+
+def save_report(out_dir: str,
                 run_summary: dict[str, Any] | None,
-                config_source: str, run_summary_source: str | None,
+                run_summary_source: str | None,
                 root_files: list[str], n_primaries: int,
                 gamma_count: int, binned_count: int,
                 outside_count: int, energy_overflow: int,
@@ -400,7 +417,7 @@ def save_report(out_dir: str, cfg: dict[str, Any],
 
     if gamma_count:
         headline = (
-            f"本次模拟发射 {n_primaries:,} 个 {float(cfg['energy_keV']):g} keV 电子，"
+            f"本次模拟发射 {n_primaries:,} 个 {float(CONFIG['energy_keV']):g} keV 电子，"
             f"近平面记录到 {gamma_count:,} 个 gamma，产额为 "
             f"{yield_per_e:.3g} gamma/e⁻；到达平面的平均光子能量约 "
             f"{mean_kev:.1f} keV，累计能量通量为 {total_per_e:.3g} MeV/e⁻。"
@@ -425,16 +442,16 @@ def save_report(out_dir: str, cfg: dict[str, Any],
         "",
         "## 模拟条件",
         "",
-        f"- 电子能量：{float(cfg['energy_keV']):g} keV",
+        f"- 电子能量：{float(CONFIG['energy_keV']):g} keV",
         f"- 电子数：{n_primaries:,}",
-        f"- 近平面距焦点：{float(cfg['near_distance_mm']):g} mm",
-        f"- 近平面半张角：{float(cfg['near_half_angle_deg']):.6f}°",
+        f"- 近平面距焦点：{float(CONFIG['near_distance_mm']):g} mm",
+        f"- 近平面半张角：{float(CONFIG['near_half_angle_deg']):.6f}°",
         f"- 近平面尺寸：{plane_size:.4f} × {plane_size:.4f} mm",
-        f"- 空间分区：{int(cfg['regions'])}×{int(cfg['regions'])}",
-        f"- 能谱范围：0–{float(cfg['max_energy_keV']):g} keV，"
-        f"{float(cfg['bin_width_keV']):g} keV/bin",
+        f"- 空间分区：{int(CONFIG['regions'])}×{int(CONFIG['regions'])}",
+        f"- 能谱范围：0–{float(CONFIG['energy_keV']):g} keV，"
+        f"{float(CONFIG['bin_width_keV']):g} keV/bin",
         f"- 分区谱绘图 bin 宽：{plot_bin_width_keV:g} keV/bin"
-        f"（原始 {float(cfg['bin_width_keV']):g} keV/bin）",
+        f"（原始 {float(CONFIG['bin_width_keV']):g} keV/bin）",
         f"- 探测平面能量通量二维图：{energy_fluence_bins}×{energy_fluence_bins} bin",
         "",
         "## 图表",
@@ -488,7 +505,8 @@ def save_report(out_dir: str, cfg: dict[str, Any],
         "## 数据来源",
         "",
         "- 原始相空间数据：ROOT，是唯一原始真相；本报告所有数值和图片均现场由其计算。",
-        f"- 配置文件：{config_source}",
+        "- 参数来源：本文件顶部 `CONFIG`（显式指定，不从 json 读取；"
+        "需与 `spectrum_simulate.py` 的 `CONFIG` 保持一致）。",
     ])
     if run_summary_source:
         lines.append(f"- 运行元数据：{run_summary_source}")
@@ -526,17 +544,16 @@ def main() -> int:
     figures_dir = os.path.join(out_dir, "figures")
     os.makedirs(figures_dir, exist_ok=True)
 
-    cfg, config_source = load_config(out_dir)
     run_summary, run_summary_source = load_run_summary(out_dir)
-    validate_config(cfg)
-    geo = near_plane_geometry(cfg)
+    validate_config()
+    geo = near_plane_geometry()
     root_files = find_root_files(out_dir)
     if not root_files:
         print("[note] 没有找到 plane_gamma.root；将按零计数生成分析输出。", flush=True)
 
     energy_fluence_bins = int(CONFIG["energy_fluence_bins"])
-    result = bin_gamma_events(root_files, cfg, geo)
-    n_primaries = int(cfg["n_primaries"])
+    result = bin_gamma_events(root_files, geo)
+    n_primaries = int(CONFIG["n_primaries"])
     spectrum_absolute = result["spectrum_absolute_MeV"]
     spectrum = spectrum_absolute / float(n_primaries)
     fluence_weights = result["fluence_weights_MeV"] / float(n_primaries)
@@ -560,6 +577,8 @@ def main() -> int:
     )
     spectrum_txt_path = None
     spectrum_txt_bins = 0
+    xcist_dat_path = None
+    xcist_dat_bins = 0
     if gamma_count:
         spectrum_txt_path, spectrum_txt_bins = export_spectrum_txt(
             result["counts_absolute"],
@@ -567,11 +586,15 @@ def main() -> int:
             out_dir,
             n_primaries,
         )
+        xcist_dat_path, xcist_dat_bins = export_xcist_dat(
+            result["counts_absolute"],
+            result["energy_edges_keV"],
+            out_dir,
+            float(CONFIG["energy_keV"]),
+        )
     report_path = save_report(
         out_dir,
-        cfg,
         run_summary,
-        config_source,
         run_summary_source,
         root_files,
         n_primaries,
@@ -601,6 +624,9 @@ def main() -> int:
     if spectrum_txt_path:
         print(f"GATE 能谱 txt     : {spectrum_txt_path} "
               f"（{spectrum_txt_bins} bins，供 xray_water_cylinder.py 直接加载）", flush=True)
+    if xcist_dat_path:
+        print(f"xcist 统一能谱    : {xcist_dat_path} "
+              f"（{xcist_dat_bins} bins，供 xray_water_cylinder.py 加载）", flush=True)
     for path in figure_paths:
         print(f"图                : {path}", flush=True)
     print("未生成 npy/npz；最终产物为报告、图表与 GATE 能谱 txt。", flush=True)

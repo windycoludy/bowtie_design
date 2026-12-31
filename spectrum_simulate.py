@@ -19,7 +19,6 @@
 
 from __future__ import annotations
 
-import glob
 import json
 import os
 import sys
@@ -38,15 +37,14 @@ WATER_RADIUS_MM = 100.0
 # 主要参数：只在这里修改，拒绝命令行注入
 # ----------------------------------------------------------------------------
 CONFIG = {
-    "energy_keV": 120.0,
-    "n_primaries": 2_100_000_000,
+    "energy_keV": 100.0,
+    "n_primaries": 12_00_000_000,
     "threads": 10,
     "sod_mm": 2390.0,
     "near_distance_mm": 100.0,
     "near_half_angle_deg": 3.639461342254748,
     "regions": 4,
     "bin_width_keV": 2.0,
-    "max_energy_keV": 120.0,
     "max_primaries_per_run": 0,
     "kill_after_plane": True,
     "output_dir": "spec_120kev",
@@ -63,7 +61,6 @@ class SpectrumConfig:
     near_half_angle_deg: float
     regions: int
     bin_width_keV: float
-    max_energy_keV: float
     max_primaries_per_run: int
     kill_after_plane: bool
     output_dir: str
@@ -79,8 +76,8 @@ class SpectrumConfig:
             raise ValueError("SOD 必须 > 0")
         if self.regions < 1:
             raise ValueError("regions 必须 >= 1")
-        if self.bin_width_keV <= 0 or self.max_energy_keV <= 0:
-            raise ValueError("能谱分箱参数必须 > 0")
+        if self.bin_width_keV <= 0:
+            raise ValueError("bin_width_keV 必须 > 0")
         if self.max_primaries_per_run < 0:
             raise ValueError("max_primaries_per_run 必须不能为负数")
         if self.near_distance_mm <= base.AL_FILTER_Z_MM:
@@ -114,6 +111,7 @@ def near_plane_geometry(cfg: SpectrumConfig) -> dict:
 def build_spectrum_simulation(cfg: SpectrumConfig, raw_dir: str) -> base.gate.Simulation:
     sim = base.gate.Simulation()
     sim.verbose_level = "WARNING"
+    sim.progress_bar = True  # 单行原地刷新进度条，显示已发射/预计 primary 数
     sim.number_of_threads = int(cfg.threads)
     sim.output_dir = raw_dir
 
@@ -233,14 +231,6 @@ def resolve_chunk_plan(cfg: SpectrumConfig) -> tuple[int, list[int], dict]:
     return limit, sizes, info
 
 
-def find_root_files(raw_dir: str) -> list[str]:
-    merged = os.path.join(raw_dir, "plane_gamma.root")
-    if os.path.exists(merged):
-        return [merged]
-    return sorted(glob.glob(os.path.join(
-        raw_dir, "jobs", "job*", "output", "plane_gamma.root")))
-
-
 def main() -> int:
     cfg = load_config()
     geo = near_plane_geometry(cfg)
@@ -303,11 +293,6 @@ def main() -> int:
             killed_particles = int(
                 getattr(kill_actor, "number_of_killed_particles", 0) or 0)
 
-    root_files = find_root_files(raw_dir)
-    if not root_files:
-        print("[note] 没有粒子到达近平面，OpenGate 未写 plane_gamma.root；"
-              "第二阶段会按零计数生成分析输出。", flush=True)
-
     summary = {
         "stage": "simulate",
         "elapsed_s": round(elapsed, 1),
@@ -321,7 +306,6 @@ def main() -> int:
         "near_plane_size_mm": geo["width_mm"],
         "kill_after_plane": cfg.kill_after_plane,
         "killed_particles": killed_particles,
-        "root_files": [os.path.relpath(p, out_dir) for p in root_files],
         "config_file": "raw/config.json",
     }
     with open(os.path.join(raw_dir, "run_summary.json"), "w", encoding="utf-8") as f:
@@ -329,7 +313,6 @@ def main() -> int:
 
     print("-" * 72, flush=True)
     print(f"仿真耗时        : {summary['elapsed_s']} s", flush=True)
-    print(f"ROOT 文件       : {summary['root_files']}", flush=True)
     print(f"运行元数据      : {os.path.join(raw_dir, 'run_summary.json')}", flush=True)
     print("下一步：python3 spectrum_analyze.py", flush=True)
     print("-" * 72, flush=True)

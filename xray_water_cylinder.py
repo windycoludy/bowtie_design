@@ -4,14 +4,20 @@
 电子束打靶 → X 射线投影仿真（Gate 10 / Geant4）
 =================================================
 模拟内容
-  1. 光子源：直接加载 spectrum_analyze.py 生成的能谱 txt（电子打靶+滤过已在第一阶段完成），
+  1. 光子源：加载统一能谱 .dat（xcist 同款，keV + 相对强度），
      以 GenericSource 的 spectrum_discrete 方式按能量抽样
-  2. 发射模型：焦点处 0.8 mm 的矩形发射窗口（点源近似），方向在朝 +Z 的前向锥内
+  2. 发射模型：焦点处直径 0.8 mm 的圆形发射窗口（点源近似），方向在朝 +Z 的前向锥内
      均匀抽样（iso + theta），锥半张角 = atan(探测器半对角 / SDD)，恰好覆盖探测器
   3. 水圆柱模体：圆柱轴沿 y（垂直于光轴），受 SOD 控制
   4. 平板探测器：SOD / SDD 控制距离，像素尺寸与矩阵大小可配
-  5. 不再放铝滤过片：固定滤过已包含在第一阶段能谱中（避免二次滤过）
-  6. 记录沉积能量：DoseActor 输出每个探测器像素内的能量沉积（MeV）图像
+  5. 固定滤过已包含在第一阶段能谱中（避免二次滤过）；本阶段按 use_bowtie
+     开关决定是否加载 bowtie 滤过片（STL），上游面距源 100 mm
+  6. 记录沉积能量：DoseActor 输出每个探测器像素内的能量沉积（MeV）
+
+输出（只有一种数据格式）
+  edep.mhd + edep.raw : DoseActor 原生的 MetaImage 格式（mhd 头部 + raw 数据，二者共同
+                        构成一份数据)，即探测器像素沉积能量图；不另存 npy/json 中间文件
+  edep_preview.png    : 同一份沉积能量的预览图（图表产物）
 
 坐标系约定（右手系，单位在内部统一换算到 mm）
   +z : 系统光轴，源 → 探测器方向（X 射线出射方向）
@@ -26,18 +32,17 @@
   用法：python xray_water_cylinder.py
         python xray_water_cylinder.py --view
   --n 超过 Geant4 单次 BeamOn 上限时自动分批，并用 OpenGate split/merge 合并结果。
-  快速验证用 --view（终端回车/N 手动发射看轨迹）。
+  快速验证用 --view（打开窗口发射少量粒子看轨迹）。
 """
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 import numpy as np
 from scipy.spatial.transform import Rotation as Rot
@@ -85,7 +90,7 @@ TARGET_ANGLE_DEG = 12.0
 TARGET_SIZE_MM = (15.0, 15.0, 5)     # 靶面横向(x) × 靶面纵向(y) × 厚度(z)，局部坐标，单位 mm
 SOURCE_TO_TARGET_MM = 30.0
 ELECTRON_SPOT_MM = 0.7                # 电子束斑直径，平行束（第一阶段用）
-FOCAL_SPOT_MM = 0.8                    # 第二阶段光子源矩形发射窗口边长（0.8 mm 点源）
+FOCAL_SPOT_MM = 0.8                    # 第二阶段光子源圆形发射窗口直径（0.8 mm 点源）
 
 PHANTOM_MATERIAL = "G4_WATER"
 PHANTOM_LENGTH_MM = 200.0
@@ -98,6 +103,10 @@ AL_FILTER_THICKNESS_MM = 0.8
 AL_FILTER_Z_MM = 40.0                 # 滤过片相对靶面焦点沿 +z 方向 40 mm（靶前方）
 AL_FILTER_SIDE_MM = 40.0              # 滤过片横向尺寸固定 40 × 40 mm
 
+# Bowtie 滤过片（STL tessellated 体）：前表面距源 100 mm，铝材质
+BOWTIE_MATERIAL = "G4_Al"
+BOWTIE_FRONT_DISTANCE_MM = 100.0
+
 CUT_TARGET_MM = 0.005
 CUT_DEFAULT_MM = 0.1
 WORLD_SIZE_MM = 6000.0
@@ -108,17 +117,19 @@ WORLD_SIZE_MM = 6000.0
 # ----------------------------------------------------------------------------
 @dataclass
 class Config:
-    energy_keV: float = 120.0
-    n_primaries: int = 200_000
-    threads: int = 4
+    energy_keV: float = 100.0
+    n_primaries: int = 200_0000000
+    threads: int = 7
     sod_mm: float = 2390.0
     sdd_mm: float = 3380.0
     phantom_radius_mm: float = 100.0
     matrix: int = 512               # 探测器矩阵（正方形）
     pixel_size_mm: float = 0.8398
     visu: str = "off"               # off | view
-    output_dir: str = "200mm"
-    spectrum_file: str = "spec_120kev/spectrum_for_gate.txt"  # 第一阶段导出的能谱 txt
+    output_dir: str = "200mm_withbowtie"
+    spectrum_file: str = "spec_100kev/tungsten_tar12_al0.8_100kV.dat"  # 统一能谱（靶角+固有过滤+kVp）
+    use_bowtie: bool = True   # False = 不建 bowtie 体积，做无滤过对照
+    bowtie_file: str = "bowtie_sim_guide/bowtie_gate_z_L40mm.stl"  # export_bowtie_stl.py 的直接产物
     max_primaries_per_run: int = 0  # 0 = 使用平台上限；调小可强制分批
 
     def validate(self) -> None:
@@ -174,7 +185,7 @@ def clean_chunk_outputs(out_dir: str) -> None:
         shutil.rmtree(campaign_dir)
     stale = (
         "edep.mhd", "edep.raw", "edep-samples.mhd.json", "merged_from.json",
-        "edep.npy", "edep_preview.png", "stats.json",
+        "edep_preview.png",
     )
     for name in stale:
         path = os.path.join(out_dir, name)
@@ -193,24 +204,34 @@ def clean_chunk_outputs(out_dir: str) -> None:
 # 外部能谱加载（GATE 的 spectrum_discrete 方式）
 # ----------------------------------------------------------------------------
 def _load_spectrum(path: str) -> tuple[np.ndarray, np.ndarray]:
-    """读取能谱 txt（两列：能量 MeV / 权重），返回 (energies, weights)。
+    """读取统一能谱（xcist .dat），返回 (energies_MeV, weights)。
+
+    统一格式：第 1 行空，第 2 行是 bin 数，之后每行 ``能量keV,相对强度``，
+    末行可选靶角。与 xcist 共用同一份文件，不再支持旧的 MeV 两列 txt。
 
     GATE GenericSource 的 ``energy.type = "spectrum_discrete"`` 需要离散能量
     ``spectrum_energies``（MeV）与对应权重 ``spectrum_weights``；权重由 GATE
-    内部按 CDF 归一化，无需手工归一。这正是 GATE 加载外部能谱的标准做法。
+    内部按 CDF 归一化，无需手工归一。
     """
     if not os.path.exists(path):
-        raise FileNotFoundError(
-            f"找不到能谱文件：{path}\n"
-            "请先运行 python3 spectrum_analyze.py 生成 spectrum_for_gate.txt")
-    energies, weights = np.loadtxt(path, unpack=True, comments="#")
-    energies = np.atleast_1d(energies).astype(float)
-    weights = np.atleast_1d(weights).astype(float)
-    if energies.size != weights.size:
-        raise ValueError(f"能谱两列长度不一致：{energies.size} vs {weights.size}（{path}）")
-    if energies.size == 0:
-        raise ValueError(f"能谱为空：{path}")
-    return energies * MeV, weights
+        raise FileNotFoundError(f"找不到能谱文件：{path}")
+
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        lines = [ln.strip() for ln in f if ln.strip()]
+    if len(lines) < 2 or not lines[0].isdigit() or "," not in lines[1]:
+        raise ValueError(
+            f"能谱格式不正确：{path}\n"
+            "需要统一格式（第 1 行空，第 2 行 bin 数，之后每行 能量keV,相对强度）")
+
+    n_bins = int(lines[0])
+    rows = [ln.split(",") for ln in lines[1:1 + n_bins]]
+    if len(rows) != n_bins:
+        raise ValueError(f"能谱 bin 数不符：声明 {n_bins}，实际 {len(rows)}（{path}）")
+    energies_keV = np.array([float(r[0]) for r in rows], dtype=float)
+    weights = np.array([float(r[1]) for r in rows], dtype=float)
+    print(f"[能谱] {n_bins} bins，{energies_keV.min():g}–{energies_keV.max():g} keV"
+          f"（{os.path.basename(path)}）", flush=True)
+    return energies_keV * 1e-3 * MeV, weights
 
 
 # ----------------------------------------------------------------------------
@@ -231,7 +252,7 @@ def build_simulation(cfg: Config, out_dir: str) -> gate.Simulation:
     _, _, target_face_center, _ = _target_geometry(cfg)
 
     # --- 源：外部能谱光子点源 --------------------------------------------
-    # 能谱 txt 由 spectrum_analyze.py 生成（两列：能量 MeV / 光子数权重）。
+    # 能谱与 xcist 共用同一份统一格式 .dat（keV + 相对强度），_load_spectrum 自动识别。
     # GATE 加载外部能谱的标准做法：energy.type = "spectrum_discrete"，
     # 把 np.loadtxt 读出的两列分别赋给 spectrum_energies / spectrum_weights。
     energies_MeV, weights = _load_spectrum(cfg.spectrum_file)
@@ -240,9 +261,9 @@ def build_simulation(cfg: Config, out_dir: str) -> gate.Simulation:
     src.energy.type = "spectrum_discrete"
     src.energy.spectrum_energies = energies_MeV
     src.energy.spectrum_weights = weights
-    # 0.8 mm 矩形发射窗口（零厚矩形，点源近似）：在焦点处 x-y 平面内均匀布点。
-    src.position.type = "box"
-    src.position.size = [FOCAL_SPOT_MM * mm, FOCAL_SPOT_MM * mm, 0]
+    # 圆形发射窗口（直径 0.8 mm，点源近似）：在焦点处 x-y 平面圆面内均匀布点。
+    src.position.type = "disc"
+    src.position.radius = (FOCAL_SPOT_MM / 2.0) * mm
     src.position.translation = (target_face_center * mm).tolist()
     # 前向锥：半张角 α = atan(探测器半对角 / SDD)，恰好覆盖整个探测器。
     # GATE 的 iso 方向约定 z = -cosθ（θ=0 指向 -Z），故朝 +Z 需 θ∈[180°-α, 180°]。
@@ -253,6 +274,21 @@ def build_simulation(cfg: Config, out_dir: str) -> gate.Simulation:
     src.direction.theta = [(180.0 - theta_max_deg) * deg, 180.0 * deg]
     src.direction.phi = [0.0, 360.0 * deg]
     src.number_of_primaries = int(cfg.n_primaries)
+
+    # --- Bowtie 滤过片：STL tessellated 体（由 cfg.use_bowtie 控制）--------
+    # STL 本地坐标（mm）：上游面 Z=0、+Z 指向探测器；横向 X∈±8.55，
+    # 挤出 Y∈±20；厚度沿 +Z 为 1–34.5 mm（中心薄、边缘厚）。
+    # origin_at_cog=False：不做重心平移，本地原点即上游面中心；
+    # translation 把本地原点放到 z = -SOD + 100 mm，即前表面距源 100 mm。
+    # 关闭时整段跳过，世界内只剩水模与探测器，用于加/不加滤过的对照仿真。
+    if cfg.use_bowtie:
+        bowtie = sim.add_volume("Tesselated", "bowtie")
+        bowtie.file_name = cfg.bowtie_file
+        bowtie.material = BOWTIE_MATERIAL
+        bowtie.origin_at_cog = False
+        bowtie.translation = [0, 0, (float(target_face_center[2])
+                                     + BOWTIE_FRONT_DISTANCE_MM) * mm]
+        bowtie.mother = "world"
 
     # --- 水圆柱模体：轴沿 y，中心在原点 ------------------------------------
     phantom = sim.add_volume("Tubs", "water_cylinder")
@@ -285,6 +321,7 @@ def build_simulation(cfg: Config, out_dir: str) -> gate.Simulation:
         visu_colors = {
             "water_cylinder": [0.20, 0.55, 0.95, 0.55],  # 水模：半透明蓝
             "detector": [0.95, 0.75, 0.15, 1.00],        # 探测器：黄
+            "bowtie": [0.90, 0.45, 0.10, 1.00],          # bowtie：橙
         }
         volumes = sim.volume_manager.volumes
         for name, color in visu_colors.items():
@@ -293,6 +330,15 @@ def build_simulation(cfg: Config, out_dir: str) -> gate.Simulation:
         src.visualization.count = 500
         src.visualization.color = "red"
         src.visualization.size = 4
+        # 源位置标记球：r=5 mm 红色，便于在 6 m world 里一眼找到发射点。
+        # 仅可视化时添加；球内为真空（同 world 材料），对光子输运无影响。
+        marker = sim.add_volume("Sphere", "source_marker")
+        marker.rmin = 0
+        marker.rmax = 5.0 * mm
+        marker.material = "G4_Galactic"
+        marker.translation = (target_face_center * mm).tolist()
+        marker.color = [1.0, 0.0, 0.0, 1.0]
+        marker.mother = "world"
 
     # --- 沉积能量记录 ------------------------------------------------------
     dose = sim.add_actor("DoseActor", "detector_edep")
@@ -313,6 +359,8 @@ def build_simulation(cfg: Config, out_dir: str) -> gate.Simulation:
     cut_default = CUT_DEFAULT_MM * mm
     try:
         cut_volumes = ["world", "water_cylinder", "detector"]
+        if cfg.use_bowtie:
+            cut_volumes.append("bowtie")
         for vol in cut_volumes:
             for particle in ("e-", "gamma", "e+"):
                 pm.set_production_cut(vol, particle, cut_default)
@@ -371,51 +419,20 @@ def read_mhd(mhd_path: str) -> tuple[np.ndarray, dict]:
 # ----------------------------------------------------------------------------
 # 结果汇总
 # ----------------------------------------------------------------------------
-def summarize(edep_zyx: np.ndarray, cfg: Config, elapsed: float,
-              run_info: dict | None = None) -> dict:
-    """edep_zyx: (1, matrix, matrix) 单位 MeV"""
+def summarize(edep_zyx: np.ndarray, cfg: Config, elapsed: float) -> dict:
+    """edep_zyx: (1, matrix, matrix) 单位 MeV；只汇总终端打印需要的量。"""
     plane = np.squeeze(edep_zyx)
     total_mev = float(plane.sum())
     nz = int(np.count_nonzero(plane))
-    _, _, source_center, _ = _target_geometry(cfg)
-    energies_MeV, _ = _load_spectrum(cfg.spectrum_file)
-    det_side_mm = cfg.matrix * cfg.pixel_size_mm
-    half_diagonal_mm = 0.5 * det_side_mm * np.sqrt(2.0)
-    theta_max_deg = float(np.degrees(np.arctan(half_diagonal_mm / cfg.sdd_mm)))
-    stats = {
+    return {
         "elapsed_s": round(elapsed, 1),
-        "n_primaries": cfg.n_primaries,
-        "source_mode": "external_spectrum",
-        "spectrum_file": cfg.spectrum_file,
-        "spectrum_bins": int(energies_MeV.size),
-        "spectrum_min_keV": round(float(energies_MeV.min()) * 1000.0, 3),
-        "spectrum_max_keV": round(float(energies_MeV.max()) * 1000.0, 3),
-        "focal_spot_mm": FOCAL_SPOT_MM,
-        "emission_window": f"rectangle {FOCAL_SPOT_MM:g}x{FOCAL_SPOT_MM:g} mm, forward cone",
-        "cone_half_angle_deg": round(theta_max_deg, 4),
-        "cone_theta_deg": [round(180.0 - theta_max_deg, 4), 180.0],
-        "sod_mm": cfg.sod_mm,
-        "sdd_mm": cfg.sdd_mm,
-        "coordinate_origin": "water_cylinder_center",
-        "source_z_mm": float(source_center[2]),
-        "water_cylinder_z_mm": 0.0,
-        "detector_z_mm": cfg.sdd_mm - cfg.sod_mm,
-        "magnification": round(cfg.sdd_mm / max(cfg.sod_mm, 1e-9), 3),
-        "pixel_size_mm": cfg.pixel_size_mm,
-        "matrix": [cfg.matrix, cfg.matrix],
-        "detector_material": DETECTOR_MATERIAL,
-        "detector_thickness_mm": DETECTOR_THICKNESS_MM,
         "total_edep_MeV": total_mev,
         "total_edep_J": total_mev * 1.602176634e-13,
-        "mean_edep_MeV_per_pixel": total_mev / plane.size,
+        "MeV_per_primary": total_mev / max(cfg.n_primaries, 1),
         "max_edep_MeV": float(plane.max()),
         "hit_pixels": nz,
         "hit_fraction": nz / plane.size,
-        "MeV_per_primary": total_mev / max(cfg.n_primaries, 1),
     }
-    if run_info:
-        stats.update(run_info)
-    return stats
 
 
 def save_preview(plane: np.ndarray, path: str) -> bool:
@@ -448,13 +465,14 @@ def parse_args(argv=None) -> Config:
 
     p = argparse.ArgumentParser(description="Gate 10 锥束 X 射线成像仿真")
     p.add_argument("--view", action="store_true",
-                   help="打开 Qt 窗口并在终端手动发射看轨迹：回车=发射 1 个，"
-                        "输入整数 N=发射 N 个，q=结束（仅看轨迹，不汇总 edep）")
+                   help="打开 Qt 窗口，发射几十个粒子并显示轨迹（opengate 推荐用法）")
     p.add_argument("--n", type=int, default=None, help="光子数（普通仿真模式的事件数）")
     p.add_argument("--threads", type=int, default=None, help="线程数（可视化时强制为 1）")
     p.add_argument("--out", default=None, help="结果输出目录")
     p.add_argument("--spectrum", default=None,
-                   help="外部能谱 txt 路径（默认 spec_120kev/spectrum_for_gate.txt）")
+                   help="统一能谱 .dat 路径（默认 spec_100kev/tungsten_tar12_al0.8_100kV.dat）")
+    p.add_argument("--no-bowtie", dest="use_bowtie", action="store_false",
+                   help="不加载 bowtie 滤过片，做无滤过对照（默认启用）")
     p.add_argument("--max-per-run", type=int, default=None,
                    help="单次 BeamOn 的粒子数上限；默认 Geant4 G4int 上限。"
                         "超过时自动分批并用 OpenGate 合并结果")
@@ -463,6 +481,10 @@ def parse_args(argv=None) -> Config:
     cfg = Config()
     if a.view:
         cfg.visu = "view"
+        if a.n is None:
+            cfg.n_primaries = 30
+        if a.out is None:
+            cfg.output_dir = "view_output"   # 避免覆盖真实的 200mm 结果
     if a.n is not None:
         cfg.n_primaries = a.n
     if a.threads is not None:
@@ -471,59 +493,34 @@ def parse_args(argv=None) -> Config:
         cfg.output_dir = a.out
     if a.spectrum:
         cfg.spectrum_file = a.spectrum
+    if not a.use_bowtie:
+        cfg.use_bowtie = False
+        if a.out is None:
+            cfg.output_dir = "200mm_nobowtie"   # 避免覆盖有 bowtie 的结果
     if a.max_per_run is not None:
         cfg.max_primaries_per_run = a.max_per_run
     return cfg
 
 
-def _view_hook(engine) -> None:
-    """在 Qt 窗口打开后，由终端手动触发发射（回车=1，N=发射 N 个，q=结束）。
+def _after_run_hook(engine) -> None:
+    """事件跑完后刷新视图并停留，让累积的轨迹可见。
 
-    opengate 的 user_hook_after_init 在 visu_commands（含 /vis/open、drawVolume）
-    执行完之后、正式 run 之前被调用；此时 engine.g4_ui 是可用的 G4UImanager，
-    可直接 ApplyCommand("/run/beamOn N") 手动发射并刷新视图（已实测 code=0）。
+    opengate 的 visu_commands 里的 flush 发生在事件之前；事件跑完后如果不
+    再 flush，轨迹只画在缓冲区里看不到。这里在 run 结束后 flush 并停留等待回车。
     """
-    ui = getattr(engine, "g4_ui", None)
-    if ui is None:
-        print("[view] 无法获取 G4UImanager，跳过手动发射", flush=True)
-        return
-    for cmd in ("/tracking/storeTrajectory 1",
-                "/vis/scene/add/trajectories smooth",
-                "/vis/scene/endOfEventAction accumulate 1000"):
-        ui.ApplyCommand(cmd)
-    ui.ApplyCommand("/vis/viewer/flush")
-    print("\n[view] 窗口已打开：回车=发射 1 个；输入整数 N=发射 N 个；q=结束。\n",
-          flush=True)
-    while True:
-        try:
-            text = input("gate> ").strip()
-        except EOFError:
-            break
-        if text.lower() in ("q", "quit", "exit"):
-            break
-        if text == "":
-            n = 1
-        else:
-            try:
-                n = int(text)
-            except ValueError:
-                print("请输入：回车 / 正整数 N / q", flush=True)
-                continue
-            if n < 1:
-                print("N 必须 >= 1", flush=True)
-                continue
-        code = ui.ApplyCommand(f"/run/beamOn {n}")
-        ui.ApplyCommand("/vis/viewer/flush")
-        print(f"[view] 已发射 {n} 个事件（ApplyCommand code={code}）", flush=True)
+    mgr = getattr(engine, "g4_ui", None)
+    if mgr is not None:
+        mgr.ApplyCommand("/vis/viewer/flush")
+    print("\n轨迹已绘制：查看窗口后按回车结束并保存结果...", flush=True)
+    try:
+        input()
+    except EOFError:
+        pass
 
 
 def main() -> int:
     cfg = parse_args()
     cfg.validate()
-    if cfg.visu == "view":
-        # 可视模式：事件数量由 _view_hook 在窗口里手动触发；这里固定为 1，
-        # 让源完成初始化即可，退出交互后不再自动跑一大批事件。
-        cfg.n_primaries = 1
 
     platform_limit = platform_max_primaries_per_run()
     requested_limit = cfg.max_primaries_per_run
@@ -544,26 +541,17 @@ def main() -> int:
               "已关闭可视化。", flush=True)
         cfg.visu = "off"
 
-    run_info = {
-        "run_mode": "chunked" if chunked else "single",
-        "platform_max_primaries_per_run": platform_limit,
-        "max_primaries_per_run": max_per_run,
-        "n_chunks": len(chunk_sizes),
-        "chunk_sizes": chunk_sizes,
-    }
-
     _, _, source_center, _ = _target_geometry(cfg)
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     if not os.path.isabs(cfg.spectrum_file):
         cfg.spectrum_file = os.path.join(script_dir, cfg.spectrum_file)
+    if cfg.use_bowtie and not os.path.isabs(cfg.bowtie_file):
+        cfg.bowtie_file = os.path.join(script_dir, cfg.bowtie_file)
     out_dir = cfg.output_dir or os.path.join(script_dir, "results")
     out_dir = os.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
     cfg.output_dir = out_dir
-
-    with open(os.path.join(out_dir, "config.json"), "w", encoding="utf-8") as f:
-        json.dump(asdict(cfg), f, ensure_ascii=False, indent=2)
 
     spec_energies, spec_weights = _load_spectrum(cfg.spectrum_file)
     detector_side_mm = cfg.matrix * cfg.pixel_size_mm
@@ -581,7 +569,7 @@ def main() -> int:
               "使用 OpenGate split/merge 自动合并。", flush=True)
     else:
         print(f"运行：单次 BeamOn（上限 {max_per_run:,}）", flush=True)
-    print(f"发射：{FOCAL_SPOT_MM:g} mm 矩形窗口（点源近似）位于焦点 "
+    print(f"发射：直径 {FOCAL_SPOT_MM:g} mm 圆形窗口（点源近似）位于焦点 "
           f"z = {source_center[2]:g} mm；前向锥 θ∈[{180.0 - theta_max_deg:.3f}°,180°]，"
           f"半张角 {theta_max_deg:.3f}°（覆盖探测器半对角 "
           f"{half_diagonal_mm:.1f} mm @ SDD {cfg.sdd_mm:g} mm）", flush=True)
@@ -591,7 +579,13 @@ def main() -> int:
           flush=True)
     print(f"模体：水圆柱 r={cfg.phantom_radius_mm} mm / 长 {PHANTOM_LENGTH_MM} mm，"
           "中心在 (0, 0, 0)", flush=True)
-    print("滤过：无（固定铝滤过已包含在第一阶段能谱中）", flush=True)
+    print("滤过：固定铝滤过已包含在第一阶段能谱中", flush=True)
+    if cfg.use_bowtie:
+        print(f"bowtie：已启用 {os.path.basename(cfg.bowtie_file)}，前表面 z = "
+              f"{source_center[2] + BOWTIE_FRONT_DISTANCE_MM:g} mm"
+              f"（距源 {BOWTIE_FRONT_DISTANCE_MM:g} mm），{BOWTIE_MATERIAL}", flush=True)
+    else:
+        print("bowtie：未启用（无滤过对照）", flush=True)
     print(f"探测器：{cfg.matrix}×{cfg.matrix} 像素 × {cfg.pixel_size_mm} mm "
           f"= {cfg.matrix * cfg.pixel_size_mm:.1f}×{cfg.matrix * cfg.pixel_size_mm:.1f} mm，"
           f"{DETECTOR_MATERIAL} {DETECTOR_THICKNESS_MM} mm", flush=True)
@@ -616,15 +610,33 @@ def main() -> int:
             if not c.startswith("/vis/scene/add/axes")
             and not c.startswith("/vis/scene/add/text")
         ]
-        print("可视化：Qt（已隐藏 world box 和坐标轴）；窗口打开后由终端手动发射", flush=True)
+        print("可视化：Qt（已隐藏 world box 和坐标轴）", flush=True)
 
-        # 单一可视模式：窗口打开后由 _view_hook 在终端手动触发 /run/beamOn，
-        # 轨迹累积显示，输入 q 退出后结束。
-        sim.init_only = True
-        sim.user_hook_after_init = _view_hook
-        print("\n在**终端**里操作：回车=发射 1 个；输入整数 N=发射 N 个；q=结束。\n"
-              "（每次发射是一个独立 run，轨迹累积显示；本模式仅用于看轨迹，不汇总 edep）",
-              flush=True)
+        # opengate 推荐用法：轨迹靠 visu_commands 开启；发射由正常 sim.run() 完成。
+        # 事件跑完后在 user_hook_after_run 里 flush + 停留，才能看到累积的轨迹。
+        sim.visu_commands = list(sim.visu_commands) + [
+            "/vis/scene/endOfEventAction accumulate",
+            # 只画 gamma：次级电子在水模/探测器内部起步，混进来会让人误判轨迹起点
+            "/vis/filtering/trajectories/create/particleFilter",
+            "/vis/filtering/trajectories/particleFilter-0/add gamma",
+            "/vis/scene/add/trajectories smooth",
+        ]
+        # 用红色点云标出源位置（焦点处 0.8 mm 窗口），便于确认轨迹起点
+        src_obj = sim.source_manager.sources.get("xray_spectrum")
+        if src_obj is not None:
+            try:
+                src_obj.visualization.count = 500
+                src_obj.visualization.color = "red"
+                src_obj.visualization.size = 5
+            except Exception as exc:
+                print(f"[warn] 源位置标记设置失败：{exc}", flush=True)
+        sim.user_hook_after_run = _after_run_hook
+        print(f"\n可视化：跑 {cfg.n_primaries} 个事件并累积轨迹；"
+              "跑完后窗口保持打开，按回车结束。", flush=True)
+        print("说明：只画 gamma 轨迹；红色球标出源位置（焦点 z = "
+              f"{source_center[2]:g} mm，直径 0.8 mm 圆形窗口）。\n"
+              "      水模/探测器内部起始的短轨迹是散射产生的次级光子，"
+              "初级轨迹的起点都汇聚在红色小球处。", flush=True)
 
     if chunked:
         clean_chunk_outputs(out_dir)
@@ -650,23 +662,15 @@ def main() -> int:
         sim.run(start_new_process=False)
     elapsed = time.time() - t0
 
-    if cfg.visu == "view":
-        print("-" * 72, flush=True)
-        print("可视化结束（仅用于查看轨迹，未汇总/保存 edep 结果）。", flush=True)
-        return 0
-
     # --- 取回沉积能量 ------------------------------------------------------
     edep_path = os.path.join(out_dir, "edep.mhd")
     if not os.path.exists(edep_path):
         cands = [f for f in os.listdir(out_dir) if f.endswith(".mhd") and "edep" in f]
         if cands:
             edep_path = os.path.join(out_dir, cands[0])
-    edep, meta = read_mhd(edep_path)
-    np.save(os.path.join(out_dir, "edep.npy"), edep)
+    edep, _ = read_mhd(edep_path)
 
-    stats = summarize(edep, cfg, elapsed, run_info)
-    with open(os.path.join(out_dir, "stats.json"), "w", encoding="utf-8") as f:
-        json.dump(stats, f, ensure_ascii=False, indent=2)
+    stats = summarize(edep, cfg, elapsed)
     if chunked:
         print(f"分批合并完成：{len(chunk_sizes)} 批结果已由 OpenGate 合并；"
               f"各批原始输出在 {os.path.join(out_dir, 'jobs')}", flush=True)
@@ -683,7 +687,7 @@ def main() -> int:
     print(f"最大像素沉积能量  : {stats['max_edep_MeV']:.6g} MeV", flush=True)
     print(f"有信号像素        : {stats['hit_pixels']} / {plane.size} "
           f"({stats['hit_fraction'] * 100:.2f}%)", flush=True)
-    print(f"图像数组形状      : {edep.shape} (z, v, u)；文件：edep.mhd / edep.npy", flush=True)
+    print(f"图像数组形状      : {edep.shape} (z, v, u)；文件：edep.mhd（数据在 edep.raw）", flush=True)
     if os.path.exists(png):
         print(f"预览图            : {png}", flush=True)
     print("-" * 72, flush=True)

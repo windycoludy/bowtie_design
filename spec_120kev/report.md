@@ -57,7 +57,7 @@
 ## 数据来源
 
 - 原始相空间数据：ROOT，是唯一原始真相；本报告所有数值和图片均现场由其计算。
-- 配置文件：config.json
+- 参数来源：本文件顶部 `CONFIG`（显式指定，不从 json 读取；需与 `spectrum_simulate.py` 的 `CONFIG` 保持一致）。
 - ROOT：plane_gamma.root
 
 ## GATE 外部能谱
